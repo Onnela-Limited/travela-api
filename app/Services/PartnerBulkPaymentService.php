@@ -2,7 +2,7 @@
 
 namespace App\Services;
 
-use App\Models\{Order, PartnerApplication, PartnerBulkOrder, User};
+use App\Models\{Order, PartnerApplication, PartnerBulkOrder, PartnerStockUnit, User};
 use App\Services\EvPay\EvPayCheckoutService;
 use Illuminate\Support\Facades\{Cache, DB};
 use Illuminate\Support\Str;
@@ -21,7 +21,11 @@ class PartnerBulkPaymentService
 
     public function clear(PartnerBulkOrder $bulk): bool
     {
-        $payment = $bulk->payment_order_id ? Order::find($bulk->payment_order_id) : null;
+        return $this->paymentIsClear($bulk, $bulk->payment_order_id ? Order::find($bulk->payment_order_id) : null);
+    }
+
+    private function paymentIsClear(PartnerBulkOrder $bulk, ?Order $payment): bool
+    {
         if (! $payment || $payment->payment_status !== 'paid' || ! $payment->paid_at || $payment->payment_gateway !== 'evpay'
             || $payment->currency !== 'USD' || $this->money->cents((string) $payment->total_amount) !== $bulk->total_cents
             || data_get($payment->metadata, 'pricing_version') !== 1 || (int) data_get($payment->metadata, 'partner_bulk_invoice_id') !== $bulk->id) return false;
@@ -31,18 +35,98 @@ class PartnerBulkPaymentService
 
     public function sync(PartnerBulkOrder $bulk): PartnerBulkOrder
     {
-        if (!in_array($bulk->status, ['pending_payment', 'cancelled'], true) || ! $bulk->payment_order_id) return $bulk;
+        if (! $bulk->payment_order_id) return $bulk;
+        if (in_array($bulk->status, ['pending_payment', 'cancelled'], true)) {
+            $bulk = $this->recordPayment($bulk);
+        }
+        if (in_array($bulk->status, ['paid', 'approved'], true)) {
+            $bulk = $this->allocateStock($bulk);
+        }
+
+        return $bulk;
+    }
+
+    private function recordPayment(PartnerBulkOrder $bulk): PartnerBulkOrder
+    {
         return DB::transaction(function () use ($bulk) {
-            PartnerApplication::whereKey($bulk->partner_application_id)->lockForUpdate()->firstOrFail();
+            $application = PartnerApplication::whereKey($bulk->partner_application_id)->lockForUpdate()->firstOrFail();
             $bulk = PartnerBulkOrder::whereKey($bulk->id)->lockForUpdate()->firstOrFail();
-            if (!in_array($bulk->status, ['pending_payment', 'cancelled'], true) || ! $this->clear($bulk)) return $bulk;
-            $payment = Order::findOrFail($bulk->payment_order_id);
-            $bulk->status = 'paid'; $bulk->paid_at = $payment->paid_at; $bulk->payment_reference = $payment->payment_reference;
-            $bulk->received_currency = 'USD'; $bulk->received_cents = $bulk->total_cents; $bulk->version++; $bulk->save();
-            DB::table('partner_bulk_events')->insert(['partner_bulk_order_id'=>$bulk->id,'stock_unit_id'=>null,'actor_type'=>'gateway','actor_id'=>0,'action'=>'paid','message'=>null,'created_at'=>now()]);
-            app(PartnerNotificationService::class)->record(PartnerApplication::findOrFail($bulk->partner_application_id),'bulk:'.$bulk->id.':'.$bulk->version,'bulk','Bulk payment received','Payment for bulk purchase '.$bulk->reference.' is recorded. It is awaiting admin approval.','/dashboard/bulk');
+            if (! in_array($bulk->status, ['pending_payment', 'cancelled'], true)) return $bulk;
+
+            $payment = Order::whereKey($bulk->payment_order_id)->lockForUpdate()->first();
+            if (! $this->paymentIsClear($bulk, $payment)) return $bulk;
+
+            $bulk->status = 'paid';
+            $bulk->paid_at = $payment->paid_at;
+            $bulk->payment_reference = $payment->payment_reference;
+            $bulk->received_currency = 'USD';
+            $bulk->received_cents = $bulk->total_cents;
+            $bulk->version++;
+            $bulk->save();
+
+            DB::table('partner_bulk_events')->insert([
+                'partner_bulk_order_id' => $bulk->id, 'actor_type' => 'gateway', 'actor_id' => 0,
+                'action' => 'paid', 'created_at' => now(),
+            ]);
+            app(PartnerNotificationService::class)->record($application, 'bulk:'.$bulk->id.':'.$bulk->version,
+                'bulk', 'Bulk payment received', 'Payment for bulk purchase '.$bulk->reference.' is confirmed. Matching SIMs will appear in Stock automatically.', '/dashboard/bulk');
+
             return $bulk;
-        },3);
+        }, 3);
+    }
+
+    private function allocateStock(PartnerBulkOrder $bulk): PartnerBulkOrder
+    {
+        return DB::transaction(function () use ($bulk) {
+            $application = PartnerApplication::whereKey($bulk->partner_application_id)->lockForUpdate()->firstOrFail();
+            $bulk = PartnerBulkOrder::whereKey($bulk->id)->lockForUpdate()->firstOrFail();
+            $service = app(PartnerBulkService::class);
+            if (! in_array($bulk->status, ['paid', 'approved'], true) || ! $service->isEligible($application)) return $bulk;
+
+            $payment = Order::whereKey($bulk->payment_order_id)->lockForUpdate()->first();
+            if (! $this->paymentIsClear($bulk, $payment)) return $bulk;
+
+            $units = $service->inventory($bulk)->orderBy('id')->lockForUpdate()->limit($bulk->quantity)->get();
+            if ($units->count() !== $bulk->quantity) return $bulk;
+
+            foreach ($units as $esim) {
+                $esim->forceFill(['partner_bulk_order_id' => $bulk->id, 'status' => 'MANAGED', 'sale_status' => 'sold'])->save();
+                PartnerStockUnit::create(['partner_bulk_order_id' => $bulk->id, 'esim_id' => $esim->id]);
+            }
+
+            $bulk->status = 'fulfilled';
+            $bulk->version++;
+            $bulk->save();
+
+            DB::table('partner_bulk_events')->insert([
+                'partner_bulk_order_id' => $bulk->id, 'actor_type' => 'system', 'actor_id' => 0,
+                'action' => 'fulfilled', 'created_at' => now(),
+            ]);
+            app(PartnerNotificationService::class)->record($application, 'bulk:'.$bulk->id.':'.$bulk->version,
+                'stock', 'Stock available', 'Bulk purchase '.$bulk->reference.' has stock ready to assign.', '/dashboard/stock');
+
+            return $bulk;
+        }, 3);
+    }
+
+    public function retryStock(?int $partnerId = null): int
+    {
+        $fulfilled = 0;
+        PartnerBulkOrder::query()
+            ->when($partnerId !== null, fn ($query) => $query->where('partner_application_id', $partnerId))
+            ->whereIn('status', ['pending_payment', 'cancelled', 'paid', 'approved'])
+            ->whereIn('payment_order_id', Order::where('payment_status', 'paid')->where('payment_gateway', 'evpay')->select('id'))
+            ->chunkById(100, function ($orders) use (&$fulfilled) {
+                foreach ($orders as $order) {
+                    try {
+                        if ($this->sync($order)->status === 'fulfilled') $fulfilled++;
+                    } catch (\Throwable $failure) {
+                        report($failure);
+                    }
+                }
+            });
+
+        return $fulfilled;
     }
 
     public function checkout(PartnerApplication $application, int $id): array
@@ -118,7 +202,7 @@ class PartnerBulkPaymentService
                     'actor_type' => $staffActor ? 'staff' : 'partner', 'actor_id' => $staffActor ?? $application->id,
                     'action' => 'cancelled', 'message' => null, 'created_at' => now()]);
                 // Cancellation is local, not a gateway refund or void. A late verified payment
-                // still passes through sync() and returns the purchase to paid/admin review.
+                // still passes through sync() and allocates stock when inventory is available.
                 return $bulk;
             }, 3);
         });

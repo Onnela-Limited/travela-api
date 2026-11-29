@@ -4,7 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\{PartnerApplication, PartnerBulkOrder, PartnerStockUnit};
-use App\Services\PartnerBulkService;
+use App\Services\{PartnerBulkPaymentService, PartnerBulkService};
 use Illuminate\Http\{JsonResponse, Request};
 use Illuminate\Support\Facades\{Crypt, DB};
 use Illuminate\Validation\Rule;
@@ -33,10 +33,11 @@ class PartnerBulkController extends Controller
         $data['team_actor']=$request->attributes->get('partner_team_member')?->id;
         return $this->json(['order' => $service->summary($service->create($application, $data))]);
     }
-    public function stock(Request $request, PartnerBulkService $service): JsonResponse
+    public function stock(Request $request, PartnerBulkService $service, PartnerBulkPaymentService $payments): JsonResponse
     {
         $application = $request->attributes->get('partner_application'); $service->eligible($application); $this->page($request);
         $filter = $request->validate(['filter' => ['nullable', Rule::in(['unassigned', 'assigned'])]])['filter'] ?? null;
+        $payments->retryStock($application->id);
         $query = $service->units($application);
         if ($filter) $filter === 'unassigned' ? $query->whereNull('user_id') : $query->whereNotNull('user_id');
         $page = $query->with(['bulkOrder', 'esim', 'assignment', 'order'])->latest('id')->paginate(20);
@@ -66,11 +67,12 @@ class PartnerBulkController extends Controller
     public function show(PartnerBulkOrder $bulk, PartnerBulkService $service): JsonResponse
     {
         $application = PartnerApplication::findOrFail($bulk->partner_application_id);
+        $summary = $service->summary($bulk);
         $events = DB::table('partner_bulk_events')->where('partner_bulk_order_id', $bulk->id)->orderBy('id')->get()->map(fn ($e) => [
             'id' => (string) $e->id, 'actor' => $e->actor_type.' #'.$e->actor_id, 'action' => $e->action,
             'message' => $e->message === null ? null : Crypt::decryptString($e->message), 'createdAt' => \Illuminate\Support\Carbon::parse($e->created_at)->toIso8601String(),
         ])->all();
-        return $this->json(['order' => [...$service->summary($bulk), 'applicationId' => $application->id, 'partner' => data_get($application->application_payload, 'profile.displayName', ''),
+        return $this->json(['order' => [...$summary, 'applicationId' => $application->id, 'partner' => data_get($application->application_payload, 'profile.displayName', ''),
             'readyInventory' => $service->inventory($bulk)->count(), 'allocated' => PartnerStockUnit::where('partner_bulk_order_id', $bulk->id)->count(), 'history' => $events]]);
     }
     public function checkout(Request $request, int $bulk): JsonResponse
@@ -101,7 +103,7 @@ class PartnerBulkController extends Controller
     }
     public function review(Request $request, PartnerBulkOrder $bulk, PartnerBulkService $service): JsonResponse
     {
-        $data = $request->validate(['decision' => ['required', Rule::in(['approved', 'rejected', 'fulfilled', 'cancelled'])], 'expected_version' => ['required', 'integer', 'min:0'],
+        $data = $request->validate(['decision' => ['required', Rule::in(['rejected', 'cancelled'])], 'expected_version' => ['required', 'integer', 'min:0'],
             'no_payment_confirmed' => ['accepted_if:decision,cancelled'], 'rejection_acknowledged' => ['accepted_if:decision,rejected'], 'message' => ['required_if:decision,cancelled,rejected','nullable','string','max:2000']]);
         return $this->json(['order' => $service->summary($service->review($bulk->id, $request->user(), $data))]);
     }

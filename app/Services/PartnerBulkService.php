@@ -16,7 +16,12 @@ class PartnerBulkService
 
     public function eligible(PartnerApplication $application): void
     {
-        abort_unless($application->status === 'approved' && in_array(data_get($application->application_payload, 'type'), ['hotel', 'tour_operator', 'event_organiser', 'airline'], true), 403, 'An approved business partner account is required.');
+        abort_unless($this->isEligible($application), 403, 'An approved business partner account is required.');
+    }
+
+    public function isEligible(PartnerApplication $application): bool
+    {
+        return $application->status === 'approved' && in_array(data_get($application->application_payload, 'type'), ['hotel', 'tour_operator', 'event_organiser', 'airline'], true);
     }
 
     public function rate(PartnerApplication $application): ?int
@@ -35,7 +40,7 @@ class PartnerBulkService
     {
         $this->eligible($application); $rate = $this->rate($application);
         return ['discountBps' => $rate, 'minimum' => 2, 'maximum' => 500,
-            'paymentInstructions' => 'Pay through the secure online checkout, then wait for admin approval. SIM stock is allocated only after approval.',
+            'paymentInstructions' => 'Pay through secure online checkout. After payment is confirmed, matching SIMs are allocated automatically and appear in Stock.',
             'bundles' => Bundle::where('active', true)->orderBy('id')->get()->filter(fn ($bundle) => $this->catalogBundle($bundle))->map(function ($bundle) use ($rate) {
                 $price = $this->money->cents((string) $bundle->price_usd);
                 $unit = $rate === null ? null : $price - intdiv($price * $rate + 5000, 10000);
@@ -93,7 +98,7 @@ class PartnerBulkService
 
     public function review(int $id, User $admin, array $data): PartnerBulkOrder
     {
-        abort_unless(in_array($data['decision'],['approved','rejected','fulfilled','cancelled'],true),422,'Only verified online payments can mark an order paid.');
+        abort_unless(in_array($data['decision'],['rejected','cancelled'],true),422,'Only cancellation and rejection are available for admin review.');
         try {
             return DB::transaction(function () use ($id, $admin, $data) {
                 $appId = PartnerBulkOrder::findOrFail($id)->partner_application_id;
@@ -101,32 +106,17 @@ class PartnerBulkService
                 $order = PartnerBulkOrder::whereKey($id)->lockForUpdate()->firstOrFail();
                 abort_unless($order->version === (int) $data['expected_version'], 409, 'Order changed. Reload before continuing.');
                 $decision = $data['decision'];
-                if ($decision === 'approved') {
-                    $this->eligible($application);
-                    abort_unless($order->status === 'paid',409,'Only paid purchases awaiting approval can be approved.');
-                    abort_unless(app(PartnerBulkPaymentService::class)->clear($order),422,'The gateway payment needs review before approval.');
-                    $order->status = 'approved';
-                } elseif ($decision === 'rejected') {
-                    abort_unless(in_array($order->status,['paid','approved'],true),409,'Only paid purchases without allocated stock can be rejected.');
+                if ($decision === 'rejected') {
+                    abort_unless(in_array($order->status, ['paid', 'approved'], true), 409, 'Only paid purchases without allocated stock can be rejected.');
                     $order->status = 'rejected';
-                } elseif ($decision === 'fulfilled') {
-                    $this->eligible($application);
-                    abort_unless($order->status === 'approved', 409, 'Admin approval is required before allocating stock.');
-                    abort_unless(app(PartnerBulkPaymentService::class)->clear($order),422,'The gateway payment needs review. Do not allocate stock.');
-                    $units = $this->inventory($order)->orderBy('id')->lockForUpdate()->limit($order->quantity)->get();
-                    if ($units->count() !== $order->quantity) throw ValidationException::withMessages(['stock' => 'There are not enough matching SIMs. Payment remains recorded; add inventory and retry allocation.']);
-                    foreach ($units as $esim) {
-                        $esim->forceFill(['partner_bulk_order_id' => $order->id, 'status' => 'MANAGED', 'sale_status' => 'sold'])->save();
-                        PartnerStockUnit::create(['partner_bulk_order_id' => $order->id, 'esim_id' => $esim->id]);
-                    }
-                    $order->status = 'fulfilled';
                 } else {
                     abort_unless($order->status === 'pending_payment' && ! $order->payment_order_id, 409, 'Only orders without a started checkout can be cancelled.'); $order->status = 'cancelled';
                 }
                 $order->message = trim($data['message'] ?? '') ?: null; $order->version++; $order->save();
                 $this->event($order, 'admin', $admin->id, $decision, null, $order->message);
-                app(PartnerNotificationService::class)->record($application,'bulk:'.$order->id.':'.$order->version,$decision==='fulfilled'?'stock':'bulk',$decision==='fulfilled'?'Stock available':'Bulk purchase update',
-                    'Bulk purchase '.$order->reference.($decision==='fulfilled'?' has stock ready to assign.':' is now '.$order->status.'. Open the purchase for details.'),$decision==='fulfilled'?'/dashboard/stock':'/dashboard/bulk');return $order;
+                app(PartnerNotificationService::class)->record($application, 'bulk:'.$order->id.':'.$order->version, 'bulk', 'Bulk purchase update',
+                    'Bulk purchase '.$order->reference.' is now '.$order->status.'. Open the purchase for details.', '/dashboard/bulk');
+                return $order;
             }, 3);
         } catch (UniqueConstraintViolationException) { throw ValidationException::withMessages(['payment_reference' => 'This payment reference is already recorded. Check the order history.']); }
     }

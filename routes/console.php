@@ -146,3 +146,10 @@ Artisan::command('esim:notify-assignment-due', function () {
 })->purpose('Email customers when their eSIM activation date is due and no number is assigned');
 
 Artisan::command('partners:send-notifications', function(){ $sent=app(\App\Services\PartnerNotificationService::class)->retry();$this->info("Partner update emails sent: {$sent}");return 0;})->purpose('Retry pending partner update emails (maximum five attempts)');
+
+Artisan::command('partners:allocate-paid-stock', function () {
+    $fulfilled = app(\App\Services\PartnerBulkPaymentService::class)->retryStock();
+    $this->info("Partner bulk orders ready in Stock: {$fulfilled}");
+
+    return 0;
+})->purpose('Retry stock allocation for verified partner bulk purchases');

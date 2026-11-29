@@ -36,7 +36,7 @@ class PartnerPaymentReplayTest extends PartnerBulkTest
         Http::assertNothingSent();
     }
 
-    public function test_replayed_bulk_payment_stays_awaiting_approval_without_duplicate_events_or_stock(): void
+    public function test_replayed_bulk_payment_without_available_inventory_does_not_duplicate_events_or_stock(): void
     {
         $partner = $this->replayPartner();
         $bundle = \App\Models\Bundle::firstOrFail();

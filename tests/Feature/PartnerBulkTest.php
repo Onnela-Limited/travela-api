@@ -3,7 +3,6 @@
 namespace Tests\Feature;
 
 use App\Models\{Bundle, Esim, Order, PartnerApplication, PartnerBulkOrder, PartnerStockUnit, User, UserEsim};
-use App\Services\{PartnerBulkService};
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\{DB, Http, Mail, Schema};
 use Illuminate\Support\Str;
@@ -246,23 +245,34 @@ class PartnerBulkTest extends TestCase
 
     public function test_insufficient_stock_never_erases_a_received_payment_or_allocates_partial_stock(): void
     {
-        $o=$this->bulk($this->partner()); $this->admin(); $this->inventory(9);
-        $this->review($o,'fulfilled',0)->assertConflict();
-        $this->pay($o)->assertOk();
-        $this->review($o,'fulfilled',1)->assertConflict();
-        $this->review($o,'approved',1)->assertOk();
-        $this->review($o,'fulfilled',2)->assertUnprocessable();
-        $this->assertSame('approved',$o->fresh()->status); $this->assertDatabaseCount('partner_stock_units',0); $this->assertSame(0,Esim::whereNotNull('partner_bulk_order_id')->count());
-        $this->inventory(1); $this->review($o,'fulfilled',2)->assertOk()->assertJsonPath('order.status','fulfilled');
-        $this->assertDatabaseCount('partner_stock_units',10); $this->assertSame(10,Esim::whereNotNull('partner_bulk_order_id')->count());
-        $this->review($o,'fulfilled',3)->assertConflict();
+        $partner = $this->partner();
+        $order = $this->bulk($partner);
+        $this->inventory(9);
+        $this->pay($order)->assertOk();
+        $this->assertSame('paid', $order->fresh()->status);
+        $this->assertSame(19000, $order->fresh()->received_cents);
+        $this->assertDatabaseCount('partner_stock_units', 0);
+        $this->assertSame(0, Esim::whereNotNull('partner_bulk_order_id')->count());
+
+        $this->inventory(1);
+        $this->asPartner($this->partner());
+        $this->getJson('/api/partner-auth/stock')->assertOk()->assertJsonPath('counts.available', 0);
+        $this->assertSame('paid', $order->fresh()->status);
+
+        $this->asPartner($partner);
+        $this->getJson('/api/partner-auth/stock')->assertOk()->assertJsonPath('counts.available', 10);
+        $this->assertSame('fulfilled', $order->fresh()->status);
+        $this->assertDatabaseCount('partner_stock_units', 10);
     }
+
 
     public function test_allocation_matches_type_network_readiness_and_excludes_sold_and_reserved_inventory(): void
     {
         $o=$this->bulk($this->partner());
         foreach ([['sim_type'=>'physical'],['network_id'=>2],['provider_status'=>'pending'],['qr_code_data'=>null],['sale_status'=>'sold'],['status'=>'MANAGED']] as $patch) $this->inventory(1,$patch);
-        $this->inventory(10); $this->admin(); $this->pay($o)->assertOk(); $this->review($o,'approved',1)->assertOk(); $this->review($o,'fulfilled',2)->assertOk();
+        $this->inventory(10); $this->pay($o)->assertOk();
+        $this->assertSame('fulfilled', $o->fresh()->status);
+        $this->assertDatabaseCount('partner_stock_units', 10);
         foreach (PartnerStockUnit::with('esim')->get() as $u) { $this->assertSame('esim',$u->esim->sim_type); $this->assertSame(1,$u->esim->network_id); }
         $this->assertSame(0,Esim::availableForAssignment()->where('sim_type','esim')->where('provider_status','active')->where('network_id',1)->whereNotNull('qr_code_data')->count());
     }
@@ -291,7 +301,7 @@ class PartnerBulkTest extends TestCase
         $order=Order::findOrFail($u->fresh()->order_id); $this->assertSame('partner_prepaid',$order->payment_gateway); $this->assertSame('0.00',$order->total_amount); $this->assertSame(1900,$order->metadata['prepaid_unit_cents']); $this->assertSame(190.0,(float)Order::sum('total_amount'));
         $this->assertSame(1,$order->metadata['pricing_version']); $this->assertSame(30,$order->orderItems->first()->validity_days);
         $this->assertStringNotContainsString($guest->email,DB::table('partner_stock_units')->where('id',$u->id)->value('guest'));
-        $this->assign($u,$guest)->assertConflict(); $this->assertDatabaseCount('orders',2); Http::assertNotSent(fn ($request)=>str_contains($request->url(),'/api/recharge')); Mail::assertSent(\App\Mail\PartnerUpdateMail::class,3); Mail::assertSentCount(3);
+        $this->assign($u,$guest)->assertConflict(); $this->assertDatabaseCount('orders',2); Http::assertNotSent(fn ($request)=>str_contains($request->url(),'/api/recharge')); Mail::assertSent(\App\Mail\PartnerUpdateMail::class,2); Mail::assertSentCount(2);
     }
 
     public function test_assignment_rejects_unverified_missing_details_existing_sim_and_no_guest_confirmation(): void
@@ -333,19 +343,32 @@ class PartnerBulkTest extends TestCase
 
     public function test_failed_audit_rolls_back_inventory_allocation(): void
     {
-        $o=$this->bulk($this->partner()); $admin=$this->admin(); $this->inventory(10); $this->pay($o)->assertOk(); $this->review($o,'approved',1)->assertOk();
+        $order = $this->bulk($this->partner());
+        $this->pay($order)->assertOk();
+        $this->inventory(10);
         Schema::drop('partner_bulk_events');
-        try { app(PartnerBulkService::class)->review($o->id,$admin,['decision'=>'fulfilled','expected_version'=>2]); $this->fail('Expected audit failure'); }
-        catch (\Illuminate\Database\QueryException) { $this->assertDatabaseCount('partner_stock_units',0); $this->assertSame(0,Esim::whereNotNull('partner_bulk_order_id')->count()); $this->assertSame('approved',$o->fresh()->status); }
+
+        try {
+            app(\App\Services\PartnerBulkPaymentService::class)->sync($order->fresh());
+            $this->fail('Expected audit failure');
+        } catch (\Illuminate\Database\QueryException) {
+            $this->assertDatabaseCount('partner_stock_units', 0);
+            $this->assertSame(0, Esim::whereNotNull('partner_bulk_order_id')->count());
+            $this->assertSame('paid', $order->fresh()->status);
+            $this->assertNotNull($order->fresh()->paid_at);
+        }
     }
+
 
     public function test_gateway_reversal_blocks_new_allocation_and_guest_assignment(): void
     {
-        $p=$this->partner(); $order=$this->bulk($p); $this->inventory(10); $this->admin(); $this->pay($order)->assertOk();
+        $p=$this->partner(); $order=$this->bulk($p); $this->pay($order)->assertOk(); $this->inventory(10);
         $payment=Order::findOrFail($order->fresh()->payment_order_id);
         $payment->update(['payment_callback'=>['last'=>['event'=>'payment.refunded']]]);
-        $this->review($order,'approved',1)->assertUnprocessable(); $this->assertDatabaseCount('partner_stock_units',0);
-        $payment->update(['payment_callback'=>null]); $this->review($order,'approved',1)->assertOk(); $this->review($order,'fulfilled',2)->assertOk();
+        $this->getJson('/api/partner-auth/stock')->assertOk()->assertJsonPath('counts.available', 0);
+        $this->assertDatabaseCount('partner_stock_units', 0);
+        $payment->update(['payment_callback'=>null]);
+        $this->getJson('/api/partner-auth/stock')->assertOk()->assertJsonPath('counts.available', 10);
         $payment->update(['payment_callback'=>['deliveries'=>[['event'=>'payment.reversed']]]]);
         $unit=PartnerStockUnit::where('partner_bulk_order_id',$order->id)->first(); $this->asPartner($p);
         $this->assign($unit,$this->guest())->assertUnprocessable(); $this->assertDatabaseCount('user_esims',0);
@@ -363,7 +386,7 @@ class PartnerBulkTest extends TestCase
         } catch (\Illuminate\Validation\ValidationException) { $this->assertDatabaseCount('user_esims',0); }
         $this->admin();
         $this->postJson('/api/admin/user-esims',['user_id'=>$guest->id,'esim_id'=>$unit->esim_id])->assertUnprocessable();
-        $this->assertDatabaseCount('user_esims',0); Mail::assertSent(\App\Mail\PartnerUpdateMail::class,3); Mail::assertSentCount(3);
+        $this->assertDatabaseCount('user_esims',0); Mail::assertSent(\App\Mail\PartnerUpdateMail::class,2); Mail::assertSentCount(2);
     }
 
     public function test_bulk_billing_orders_do_not_replace_customer_bundle_orders(): void
@@ -374,21 +397,27 @@ class PartnerBulkTest extends TestCase
         Http::assertNotSent(fn ($request)=>str_contains($request->url(),'/api/recharge'));
     }
 
-    public function test_paid_purchase_waits_for_separate_admin_approval_before_stock_allocation(): void
+    public function test_verified_payment_immediately_allocates_stock_and_replays_do_not_duplicate_it(): void
     {
-        $p=$this->partner(); $order=$this->bulk($p); $this->inventory(10); $this->pay($order)->assertOk();
-        $this->assertSame('paid',$order->fresh()->status); $this->assertDatabaseCount('partner_stock_units',0);
-        $this->review($order,'approved',1)->assertUnauthorized();
-        $admin=$this->admin();
-        $this->review($order,'fulfilled',1)->assertConflict();
-        $this->review($order,'approved',1)->assertOk()->assertJsonPath('order.status','approved')->assertJsonPath('order.version',2);
-        $this->assertDatabaseCount('partner_stock_units',0);
-        $this->assertSame($admin->id,DB::table('partner_bulk_events')->where('action','approved')->value('actor_id'));
-        $this->review($order,'approved',2)->assertConflict();
-        $this->webhook(Order::findOrFail($order->fresh()->payment_order_id),190)->assertOk();
-        $this->assertSame('approved',$order->fresh()->status); $this->assertSame(2,$order->fresh()->version);
-        $this->review($order,'fulfilled',2)->assertOk(); $this->assertDatabaseCount('partner_stock_units',10);
+        $partner = $this->partner();
+        $order = $this->bulk($partner);
+        $this->inventory(10);
+        $this->pay($order)->assertOk();
+
+        $this->assertSame('fulfilled', $order->fresh()->status);
+        $this->assertSame(2, $order->fresh()->version);
+        $this->assertDatabaseCount('partner_stock_units', 10);
+        $this->getJson('/api/partner-auth/stock')->assertOk()
+            ->assertJsonPath('counts.available', 10)
+            ->assertJsonPath('units.0.state', 'unassigned');
+
+        $this->webhook(Order::findOrFail($order->fresh()->payment_order_id), 190)->assertOk();
+        $this->assertSame(2, $order->fresh()->version);
+        $this->assertDatabaseCount('partner_stock_units', 10);
+        $this->assertSame(['paid', 'fulfilled'], DB::table('partner_bulk_events')
+            ->whereIn('action', ['paid', 'fulfilled', 'approved'])->orderBy('id')->pluck('action')->all());
     }
+
 
     public function test_paid_purchase_rejection_preserves_payment_and_requires_a_reason_and_acknowledgement(): void
     {
@@ -399,18 +428,27 @@ class PartnerBulkTest extends TestCase
         $payment=Order::findOrFail($order->fresh()->payment_order_id);
         $this->assertSame('paid',$payment->payment_status); $this->assertSame(19000,$order->fresh()->received_cents);
         $this->assertNotNull($order->fresh()->paid_at); $this->assertDatabaseCount('partner_stock_units',0);
-        $this->review($order,'approved',2)->assertConflict(); $this->review($order,'fulfilled',2)->assertConflict();
+        $this->review($order,'approved',2)->assertUnprocessable(); $this->review($order,'fulfilled',2)->assertUnprocessable();
         $this->assertStringNotContainsString('PRIVATE-DECLINE',DB::table('partner_bulk_events')->where('action','rejected')->value('message'));
         $this->asPartner($p); $this->getJson('/api/partner-auth/bulk')->assertJsonPath('orders.0.status','rejected')->assertJsonPath('orders.0.message','PRIVATE-DECLINE');
     }
 
-    public function test_approval_audit_failure_does_not_release_stock_or_approve_the_purchase(): void
+    public function test_scheduled_retry_allocates_preexisting_paid_and_approved_orders(): void
     {
-        $order=$this->bulk($this->partner()); $this->pay($order)->assertOk(); $admin=$this->admin();
-        Schema::drop('partner_bulk_events');
-        try { app(PartnerBulkService::class)->review($order->id,$admin,['decision'=>'approved','expected_version'=>1]); $this->fail('Expected audit failure'); }
-        catch (\Illuminate\Database\QueryException) { $this->assertSame('paid',$order->fresh()->status); $this->assertSame(1,$order->fresh()->version); $this->assertDatabaseCount('partner_stock_units',0); }
+        foreach (['paid', 'approved'] as $status) {
+            $order = $this->bulk($this->partner());
+            $this->pay($order)->assertOk();
+            $order->fresh()->update(['status' => $status]);
+        }
+
+        $this->inventory(20);
+        $this->artisan('partners:allocate-paid-stock')->assertExitCode(0);
+        $this->assertSame(2, PartnerBulkOrder::where('status', 'fulfilled')->count());
+        $this->assertDatabaseCount('partner_stock_units', 20);
+        $this->artisan('partners:allocate-paid-stock')->assertExitCode(0);
+        $this->assertDatabaseCount('partner_stock_units', 20);
     }
+
 
     public function test_front_desk_can_assign_and_handover_only_its_own_stock_with_staff_audit(): void
     {
@@ -427,13 +465,13 @@ class PartnerBulkTest extends TestCase
         $this->postJson('/api/partner-auth/bulk',$this->payload())->assertForbidden();
     }
 
-    public function test_paid_approved_and_fulfilled_updates_are_recorded_by_real_workflow(): void
+    public function test_paid_and_stock_ready_updates_are_recorded_by_real_workflow(): void
     {
         $p=$this->partner();$order=$this->fulfilled($p);
         $rows=DB::table('partner_notifications')->where('partner_application_id',$p->id)->orderBy('id')->get();
-        $this->assertSame(['bulk','bulk','stock'],$rows->pluck('category')->all());
-        $this->assertSame(3,$rows->pluck('event_key')->unique()->count());
-        $this->asPartner($p);$this->getJson('/api/partner-auth/notifications')->assertOk()->assertJsonPath('unread',3);
+        $this->assertSame(['bulk','stock'],$rows->pluck('category')->all());
+        $this->assertSame(2,$rows->pluck('event_key')->unique()->count());
+        $this->asPartner($p);$this->getJson('/api/partner-auth/notifications')->assertOk()->assertJsonPath('unread',2);
     }
 
     private function partner(string $type='hotel',string $status='approved'): PartnerApplication
@@ -471,8 +509,9 @@ class PartnerBulkTest extends TestCase
     }
     private function fulfilled(PartnerApplication $p,string $type='esim'): PartnerBulkOrder
     {
-        $o=$this->bulk($p,$type); $this->inventory(10,['sim_type'=>$type]); $this->admin();
-        $this->pay($o)->assertOk(); $this->review($o,'approved',1)->assertOk(); $this->review($o,'fulfilled',2)->assertOk(); return $o->fresh();
+        $o=$this->bulk($p,$type); $this->inventory(10,['sim_type'=>$type]);
+        $this->pay($o)->assertOk();
+        return $o->fresh();
     }
     private function guest(): User
     {

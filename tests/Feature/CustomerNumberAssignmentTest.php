@@ -62,6 +62,42 @@ class CustomerNumberAssignmentTest extends TestCase
         Http::assertNothingSent(); Mail::assertNothingSent();
     }
 
+    public function test_inventory_catalog_reports_live_assignment_and_availability_after_recycling(): void
+    {
+        [, $assignment, $available] = $this->fixture();
+        $sim = $assignment->esim;
+        $sold = Esim::create([
+            'msisdn' => '255700000003',
+            'network_id' => 1,
+            'status' => 'AVAILABLE',
+            'sale_status' => 'sold',
+            'provider_status' => 'active',
+        ]);
+
+        $catalog = function () {
+            $response = $this->getJson('/api/admin/esims?per_page=100')->assertOk();
+            $this->assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
+
+            return collect($response->json('data.data'))->keyBy('id');
+        };
+
+        $before = $catalog();
+        $this->assertSame($assignment->id, $before[$sim->id]['assignment_id']);
+        $this->assertFalse($before[$sim->id]['available_for_assignment']);
+        $this->assertTrue($before[$available->id]['available_for_assignment']);
+        $this->assertNull($before[$sold->id]['assignment_id']);
+        $this->assertFalse($before[$sold->id]['available_for_assignment']);
+
+        $this->postJson('/api/admin/user-esims/'.$assignment->id.'/recycle', [
+            'ready_for_reassignment' => true,
+        ])->assertOk();
+
+        $after = $catalog();
+        $this->assertNull($after[$sim->id]['assignment_id']);
+        $this->assertTrue($after[$sim->id]['available_for_assignment']);
+        $this->assertCount($before->count(), $after);
+    }
+
     public function test_replay_is_idempotent_and_changed_payload_cannot_reuse_request(): void
     {
         [$user, $previous, $new] = $this->fixture(); $payload = $this->payload($previous, $new);

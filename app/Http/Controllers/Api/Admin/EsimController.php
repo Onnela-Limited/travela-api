@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\Esim;
+use App\Models\UserEsim;
 use App\Services\Esim\QrCode\QrImageValidator;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -22,6 +23,20 @@ class EsimController extends Controller
         ]);
 
         $query = Esim::query()
+            ->addSelect([
+                'assignment_id' => UserEsim::query()
+                    ->select('id')
+                    ->whereColumn('user_esims.esim_id', 'esims.id')
+                    ->latest('id')
+                    ->limit(1),
+                'available_inventory_id' => Esim::query()
+                    ->from('esims as inventory')
+                    ->availableForAssignment()
+                    ->where('inventory.provider_status', Esim::PROVIDER_STATUS_ACTIVE)
+                    ->whereColumn('inventory.id', 'esims.id')
+                    ->select('inventory.id'),
+            ])
+            ->useWritePdo()
             ->with(['importBatch', 'importItems'])
             ->orderByDesc('created_at')
             ->orderByDesc('id');
@@ -48,7 +63,7 @@ class EsimController extends Controller
         return response()->json([
             'success' => true,
             'data' => $paginator,
-        ]);
+        ])->header('Cache-Control', 'private, no-store');
     }
 
     public function qr(Esim $esim): StreamedResponse|JsonResponse
@@ -181,6 +196,10 @@ class EsimController extends Controller
             'iccid' => $iccid !== '' ? $iccid : null,
             'sim_type' => $simType !== '' ? $simType : null,
             'status' => $esim->sale_status ?? Esim::SALE_STATUS_AVAILABLE,
+            'assignment_id' => $esim->assignment_id === null ? null : (int) $esim->assignment_id,
+            'available_for_assignment' => $esim->available_inventory_id !== null,
+            'partner_reserved' => $esim->partner_bulk_order_id !== null,
+            'provider_status' => $esim->provider_status,
             'import_batch_id' => $esim->import_batch_id,
             'has_qr_code' => (bool) $esim->qr_code_path,
             'created_at' => $esim->created_at,

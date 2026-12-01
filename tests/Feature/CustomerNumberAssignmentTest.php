@@ -98,6 +98,42 @@ class CustomerNumberAssignmentTest extends TestCase
         $this->assertCount($before->count(), $after);
     }
 
+    public function test_old_activation_and_recharge_cannot_recreate_a_recycled_assignment(): void
+    {
+        [$user, $assignment, , , $order] = $this->fixture();
+        $esim = $assignment->esim;
+        $order->update(['metadata' => ['simType' => 'esim'], 'recharge_status' => 'failed']);
+
+        // Legacy recharge orders can identify the number by MSISDN alone.
+        $legacy = $order->replicate();
+        $legacy->draft_id = 'LEGACY-TOPUP';
+        $legacy->metadata = ['msisdn' => '+'.$esim->msisdn];
+        $legacy->save();
+
+        $this->postJson('/api/admin/user-esims/'.$assignment->id.'/recycle', [
+            'ready_for_reassignment' => true,
+        ])->assertOk();
+
+        $activation = app(\App\Services\Esim\ScheduledEsimActivationService::class);
+        $recharge = app(\App\Services\Esim\OrderRechargeService::class);
+
+        $this->assertSame('assignment_recycled', $activation->activateOrder($order)['status']);
+        foreach ([$order, $legacy] as $retryOrder) {
+            $this->assertSame('assignment_recycled', $recharge->rechargePaidOrder($retryOrder)['recharge_status']);
+        }
+
+        $this->assertDatabaseMissing('user_esims', ['user_id' => $user->id]);
+        $this->assertTrue(Esim::availableForAssignment()->whereKey($esim->id)->exists());
+        $this->assertDatabaseCount('number_recycle_history', 1);
+        Http::assertNothingSent();
+        Mail::assertNothingSent();
+
+        $newCustomer = User::factory()->create(['role' => 'user']);
+        $newAssignment = UserEsim::create(['user_id' => $newCustomer->id, 'esim_id' => $esim->id]);
+        $this->assertSame('assignment_recycled', $recharge->rechargePaidOrder($legacy)['recharge_status']);
+        $this->assertDatabaseHas('user_esims', ['id' => $newAssignment->id, 'user_id' => $newCustomer->id]);
+    }
+
     public function test_replay_is_idempotent_and_changed_payload_cannot_reuse_request(): void
     {
         [$user, $previous, $new] = $this->fixture(); $payload = $this->payload($previous, $new);

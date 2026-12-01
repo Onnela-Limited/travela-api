@@ -21,6 +21,7 @@ class SimAssignmentService
         private readonly OrderRechargeService $orderRecharge,
         private readonly EsimActivationEmailService $activationEmail,
         private readonly EsimAssignmentDueEmailService $assignmentDueEmail,
+        private readonly NumberRecycleService $numberRecycle,
     ) {}
 
     public function orderIsPaid(Order $order): bool
@@ -92,6 +93,10 @@ class SimAssignmentService
             ];
         }
 
+        if ($this->numberRecycle->endedAssignmentForOrder($order)) {
+            return $this->recycledOrderResult($order);
+        }
+
         $assignment = $this->resolveTopUpAssignment($order);
         if (! $assignment?->esim) {
             Log::warning('Top-up fulfillment failed: no assigned SIM for user', [
@@ -144,6 +149,10 @@ class SimAssignmentService
             ];
         }
 
+        if ($this->numberRecycle->endedAssignmentForOrder($order)) {
+            return $this->recycledOrderResult($order);
+        }
+
         $simType = $this->orderSimType($order);
         if (! $simType) {
             return [
@@ -185,6 +194,10 @@ class SimAssignmentService
                 'sim_type' => Esim::SIM_TYPE_ESIM,
                 'reason' => 'no_esim_inventory',
             ];
+        }
+
+        if (! $assignment) {
+            return $this->recycledOrderResult($order);
         }
 
         return [
@@ -241,6 +254,13 @@ class SimAssignmentService
         }
 
         $assignment = DB::transaction(function () use ($order, $esim) {
+            \App\Models\User::whereKey($order->user_id)->lockForUpdate()->firstOrFail();
+            if ($this->numberRecycle->endedAssignmentForOrder($order)) {
+                throw ValidationException::withMessages([
+                    'draft_id' => ['The number assigned to this order was recycled.'],
+                ]);
+            }
+
             $lockedEsim = Esim::query()->whereKey($esim->id)->lockForUpdate()->firstOrFail();
 
             if (UserEsim::where('esim_id', $lockedEsim->id)->exists()) {
@@ -290,6 +310,10 @@ class SimAssignmentService
             throw ValidationException::withMessages([
                 'simType' => ['Order simType must be esim for self-service assignment.'],
             ]);
+        }
+
+        if ($this->numberRecycle->endedAssignmentForOrder($order)) {
+            return $this->recycledOrderResult($order);
         }
 
         if (! $this->activationDateIsDue($order)) {
@@ -352,8 +376,11 @@ class SimAssignmentService
             ];
         }
 
-        $due = $this->activationDateIsDue($order);
+        if ($this->numberRecycle->endedAssignmentForOrder($order)) {
+            return $this->recycledOrderResult($order);
+        }
 
+        $due = $this->activationDateIsDue($order);
         return [
             'assigned' => false,
             'sim_type' => Esim::SIM_TYPE_ESIM,
@@ -379,7 +406,7 @@ class SimAssignmentService
             return null;
         }
 
-        if ($this->findAssignmentForOrder($order)) {
+        if ($this->findAssignmentForOrder($order) || $this->numberRecycle->endedAssignmentForOrder($order)) {
             return null;
         }
 
@@ -395,7 +422,7 @@ class SimAssignmentService
     public function notifyAssignmentDue(Order $order): void
     {
         $iso = $this->activationDateIso($order);
-        if ($iso === null || ! $this->activationDateIsDue($order)) {
+        if ($iso === null || ! $this->activationDateIsDue($order) || $this->numberRecycle->endedAssignmentForOrder($order)) {
             return;
         }
 
@@ -530,7 +557,17 @@ class SimAssignmentService
         return $summary;
     }
 
-    private function assignEsimFromInventory(Order $order, bool $requireQrCode = false): UserEsim
+    private function recycledOrderResult(Order $order): array
+    {
+        return [
+            'assigned' => false,
+            'sim_type' => $this->orderSimType($order),
+            'reason' => 'assignment_recycled',
+            'order_id' => $order->id,
+        ];
+    }
+
+    private function assignEsimFromInventory(Order $order, bool $requireQrCode = false): ?UserEsim
     {
         if (! $order->user_id) {
             throw new \RuntimeException('Order has no user_id.');
@@ -539,6 +576,10 @@ class SimAssignmentService
         return DB::transaction(function () use ($order, $requireQrCode) {
             // Serialize assignment even when this customer's first SIM row does not exist yet.
             \App\Models\User::whereKey($order->user_id)->lockForUpdate()->firstOrFail();
+            if ($this->numberRecycle->endedAssignmentForOrder($order)) {
+                return null;
+            }
+
             $existing = UserEsim::query()
                 ->where('user_id', $order->user_id)
                 ->lockForUpdate()

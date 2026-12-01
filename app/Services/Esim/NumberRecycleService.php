@@ -2,7 +2,7 @@
 
 namespace App\Services\Esim;
 
-use App\Models\{Esim, PartnerStockUnit, User, UserEsim};
+use App\Models\{Esim, Order, PartnerStockUnit, User, UserEsim};
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
@@ -78,6 +78,41 @@ class NumberRecycleService
 
             return DB::table('number_recycle_history')->find($id);
         }, 3);
+    }
+
+    public function endedAssignmentForOrder(Order $order): bool
+    {
+        $metadata = $order->metadata ?? [];
+        $assignmentIds = array_filter([
+            (int) data_get($metadata, 'user_esim_id'),
+            (int) data_get($metadata, 'recharge.user_esim_id'),
+        ]);
+        $esimId = (int) data_get($metadata, 'esim_id');
+        $msisdn = Esim::normalizeMsisdn((string) data_get($metadata, 'msisdn', ''));
+
+        return DB::table('number_recycle_history')
+            ->useWritePdo()
+            ->where(function ($query) use ($order, $assignmentIds, $esimId, $msisdn) {
+                $query->where('assignment_snapshot->order_id', (int) $order->id);
+                if ($assignmentIds !== []) {
+                    $query->orWhereIn('user_esim_id', $assignmentIds);
+                }
+                if ($order->user_id && $order->created_at && ($esimId || $msisdn !== '')) {
+                    $query->orWhere(function ($legacy) use ($order, $esimId, $msisdn) {
+                        $legacy->where('former_user_id', $order->user_id)
+                            ->where('recycled_at', '>=', $order->created_at)
+                            ->where(function ($number) use ($esimId, $msisdn) {
+                                if ($esimId) {
+                                    $number->where('esim_id', $esimId);
+                                }
+                                if ($msisdn !== '') {
+                                    $number->orWhereIn('msisdn', [$msisdn, '+'.$msisdn]);
+                                }
+                            });
+                    });
+                }
+            })
+            ->exists();
     }
 
     public function monthlyCount(?string $month): array

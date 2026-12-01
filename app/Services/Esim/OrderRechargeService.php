@@ -21,6 +21,7 @@ class OrderRechargeService
         private readonly VodacomSimManagerService $vodacom,
         private readonly UserEsimOrderLinkService $esimOrderLink,
         private readonly VodacomBalanceService $balances,
+        private readonly NumberRecycleService $numberRecycle,
     ) {}
 
     /**
@@ -110,8 +111,16 @@ class OrderRechargeService
             ];
         }
 
+        if ($this->numberRecycle->endedAssignmentForOrder($order)) {
+            return $this->recycledOrderResult();
+        }
+
         $assignment = $this->resolveUserEsimForOrder($order);
         if (! $assignment?->esim) {
+            if ($this->numberRecycle->endedAssignmentForOrder($order)) {
+                return $this->recycledOrderResult();
+            }
+
             $userEsimCount = UserEsim::where('user_id', $order->user_id)->count();
             $message = 'No user eSIM assignment with MSISDN found for this order user.';
             Log::error('Order recharge failed: missing user eSIM', [
@@ -478,6 +487,12 @@ class OrderRechargeService
         }
     }
 
+    private function recycledOrderResult(): array
+    {
+        return ['processed' => 0, 'skipped' => 0, 'failed' => 0,
+            'errors' => ['The number assigned to this order was recycled.'], 'recharge_status' => 'assignment_recycled'];
+    }
+
     private function orderIsPaid(Order $order): bool
     {
         return $order->payment_status === 'paid' || $order->status === 'paid';
@@ -712,7 +727,7 @@ class OrderRechargeService
 
         if (! empty($meta['msisdn']) && is_string($meta['msisdn'])) {
             $assignment = $this->resolveOrAssignByMsisdn($order->user_id, $meta['msisdn'], $order);
-            if ($assignment) {
+            if ($assignment || $this->numberRecycle->endedAssignmentForOrder($order)) {
                 return $assignment;
             }
         }
@@ -767,8 +782,11 @@ class OrderRechargeService
             return null;
         }
 
-        $assignment = DB::transaction(function () use ($esim, $userId) {
+        $assignment = DB::transaction(function () use ($esim, $userId, $order) {
             $locked = Esim::whereKey($esim->id)->lockForUpdate()->firstOrFail();
+            if ($order && $this->numberRecycle->endedAssignmentForOrder($order)) {
+                return null;
+            }
             if ($locked->partner_bulk_order_id || UserEsim::where('esim_id', $locked->id)->exists()) return null;
             $assignment = UserEsim::create(['user_id' => $userId, 'esim_id' => $locked->id]);
             $locked->update(['status' => 'MANAGED']);

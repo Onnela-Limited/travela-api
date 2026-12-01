@@ -383,6 +383,7 @@ class UserEsimController extends Controller
                     'payment_not_paid' => 'payment_required',
                     'scheduled' => 'scheduled',
                     'awaiting_confirmation' => 'awaiting_confirmation',
+                    'assignment_recycled' => 'assignment_recycled',
                     default => 'not_assigned',
                 },
                 'has_sim' => false,
@@ -393,6 +394,7 @@ class UserEsimController extends Controller
                 'message' => match ($result['reason'] ?? '') {
                     'no_esim_inventory' => 'No eSIM numbers available yet. Retry shortly.',
                     'payment_not_paid' => 'Complete payment before a SIM can be assigned.',
+                    'assignment_recycled' => 'The number assigned to this order was recycled.',
                     default => 'SIM could not be assigned.',
                 },
                 'inventory' => [

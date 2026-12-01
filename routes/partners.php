@@ -87,5 +87,6 @@ Route::middleware([\App\Http\Middleware\AuthenticatePartnerSession::class,\App\H
 
 Route::middleware(\App\Http\Middleware\AuthenticatePartnerSession::class)->prefix('partner-auth/notifications')->group(function(){
  Route::get('/',[\App\Http\Controllers\Api\PartnerNotificationController::class,'index']);
+ Route::post('/read-all',[\App\Http\Controllers\Api\PartnerNotificationController::class,'readAll'])->middleware('throttle:60,1');
  Route::post('/{notification}/read',[\App\Http\Controllers\Api\PartnerNotificationController::class,'read'])->whereNumber('notification')->middleware('throttle:60,1');
 });

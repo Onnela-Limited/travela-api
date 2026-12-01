@@ -9,6 +9,16 @@ class PartnerNotificationController extends Controller {
   $unread=(clone $query)->whereNull('read_at')->count();$page=$query->orderByDesc('id')->paginate(20);
   return response()->json(['notifications'=>$page->getCollection()->map(fn($r)=>$service->summary($r))->all(),'unread'=>$unread,'pagination'=>['page'=>$page->currentPage(),'lastPage'=>$page->lastPage(),'total'=>$page->total()]])->header('Cache-Control','private, no-store');
  }
+ public function readAll(Request $request, PartnerNotificationService $service)
+ {
+  $now = now();
+  $service->scope($request->attributes->get('partner_application'), $request->attributes->get('partner_team_member'))
+   ->whereNull('read_at')
+   ->update(['read_at' => $now, 'updated_at' => $now]);
+
+  return response()->noContent()->header('Cache-Control', 'private, no-store');
+ }
+
  public function read(Request $request,int $notification,PartnerNotificationService $service){
   $query=$service->scope($request->attributes->get('partner_application'),$request->attributes->get('partner_team_member'))->where('id',$notification);abort_unless((clone $query)->exists(),404);
   (clone $query)->whereNull('read_at')->update(['read_at'=>now(),'updated_at'=>now()]);

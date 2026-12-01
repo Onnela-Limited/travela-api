@@ -32,6 +32,35 @@ class PartnerNotificationTest extends TestCase
   $id=DB::table('partner_notifications')->where('partner_team_member_id',$manager->id)->value('id');$this->postJson('/api/partner-auth/notifications/'.$id.'/read')->assertOk();$first=DB::table('partner_notifications')->where('id',$id)->value('read_at');
   $this->travel(1)->minutes();$this->postJson('/api/partner-auth/notifications/'.$id.'/read')->assertOk();$this->assertSame($first,DB::table('partner_notifications')->where('id',$id)->value('read_at'));$this->getJson('/api/partner-auth/notifications')->assertJsonPath('unread',0);
  }
+ public function test_mark_all_reads_every_page_for_the_current_recipient_only(): void
+ {
+  $manager = $this->staff('manager');
+  $this->record();
+  foreach (range(1, 21) as $index) {
+   $this->record('stock:'.$index, 'stock');
+  }
+
+  $url = '/api/partner-auth/notifications/read-all';
+  $this->postJson($url)->assertUnauthorized();
+  $manager->update(['role' => 'front_desk']);
+  $this->asPartner($manager);
+  $this->getJson('/api/partner-auth/notifications')->assertOk()->assertJsonCount(20, 'notifications')
+   ->assertJsonPath('unread', 21);
+  $this->postJson($url)->assertNoContent();
+  $this->getJson('/api/partner-auth/notifications?page=2')->assertOk()->assertJsonPath('unread', 0);
+  $this->assertSame(1, DB::table('partner_notifications')->where('partner_team_member_id', $manager->id)
+   ->where('category', 'bulk')->whereNull('read_at')->count());
+
+  $read = DB::table('partner_notifications')->where('partner_team_member_id', $manager->id)->where('category', 'stock');
+  $readAt = $read->value('read_at');
+  $this->travel(1)->minutes();
+  $this->postJson($url)->assertNoContent();
+  $this->assertSame($readAt, $read->value('read_at'));
+
+  $this->asPartner();
+  $this->getJson('/api/partner-auth/notifications')->assertOk()->assertJsonPath('unread', 22);
+ }
+
  public function test_role_downgrade_hides_old_financial_updates_and_revocation_blocks_delivery(): void {
   $manager=$this->staff('manager');$this->record();$id=DB::table('partner_notifications')->where('partner_team_member_id',$manager->id)->value('id');$manager->update(['role'=>'front_desk']);$this->asPartner($manager);
   $this->getJson('/api/partner-auth/notifications')->assertJsonCount(0,'notifications');$this->postJson('/api/partner-auth/notifications/'.$id.'/read')->assertNotFound();$this->assertFalse($this->service->deliver($id));

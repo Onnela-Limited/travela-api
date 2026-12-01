@@ -88,9 +88,17 @@ class PartnerBulkService
 
     public function inventory(PartnerBulkOrder $order): Builder
     {
-        return Esim::availableForAssignment()->where('provider_status', Esim::PROVIDER_STATUS_ACTIVE)
-            ->where('network_id', $order->network_id)->where('sim_type', $order->sim_type)->whereNotNull('iccid')->where('iccid', '!=', '')
-            ->whereNotNull('msisdn')->where('msisdn', '!=', '')->when($order->sim_type === 'esim', fn ($q) => $q->whereNotNull('qr_code_data')->where('qr_code_data', '!=', ''));
+        return Esim::availableForAssignment()
+            ->where('provider_status', Esim::PROVIDER_STATUS_ACTIVE)
+            ->where('network_id', $order->network_id)
+            ->where('sim_type', $order->sim_type)
+            ->whereNotNull('msisdn')
+            ->where('msisdn', '!=', '')
+            ->when(
+                $order->sim_type === Esim::SIM_TYPE_ESIM,
+                fn ($query) => $query->whereNotNull('qr_code_data')->where('qr_code_data', '!=', ''),
+                fn ($query) => $query->whereNotNull('iccid')->where('iccid', '!=', ''),
+            );
     }
 
     public function review(int $id, User $admin, array $data): PartnerBulkOrder
@@ -131,7 +139,7 @@ class PartnerBulkService
         if ($unit->assignment?->device_activated_at) $state = 'installed';
         if ($expires && $expires->isPast()) $state = 'expired';
         return ['id' => (string) $unit->id, 'version' => $unit->version, 'bundle' => $unit->bulkOrder->bundle_name,
-            'simType' => $unit->bulkOrder->sim_type, 'iccid' => $unit->esim->iccid, 'state' => $state,
+            'simType' => $unit->bulkOrder->sim_type, 'msisdn' => $unit->esim->msisdn, 'iccid' => $unit->esim->iccid, 'state' => $state,
             'guest' => $unit->guest, 'bundleReady' => $unit->order?->recharge_status === 'success', 'expiresAt' => $expires?->toIso8601String(),
             'handedOverAt' => $unit->handed_over_at?->toIso8601String()];
     }

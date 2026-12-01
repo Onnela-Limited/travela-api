@@ -320,13 +320,37 @@ class PartnerBulkTest extends TestCase
 
     public function test_allocation_matches_type_network_readiness_and_excludes_sold_and_reserved_inventory(): void
     {
-        $o=$this->bulk($this->partner());
+        $partner = $this->partner();
+        $o = $this->bulk($partner);
         foreach ([['sim_type'=>'physical'],['network_id'=>2],['provider_status'=>'pending'],['qr_code_data'=>null],['sale_status'=>'sold'],['status'=>'MANAGED']] as $patch) $this->inventory(1,$patch);
-        $this->inventory(10); $this->pay($o)->assertOk();
+        $this->inventory(10, ['iccid' => null]);
+        $this->pay($o)->assertOk();
         $this->assertSame('fulfilled', $o->fresh()->status);
         $this->assertDatabaseCount('partner_stock_units', 10);
         foreach (PartnerStockUnit::with('esim')->get() as $u) { $this->assertSame('esim',$u->esim->sim_type); $this->assertSame(1,$u->esim->network_id); }
         $this->assertSame(0,Esim::availableForAssignment()->where('sim_type','esim')->where('provider_status','active')->where('network_id',1)->whereNotNull('qr_code_data')->count());
+        $this->asPartner($partner);
+        $stock = $this->getJson('/api/partner-auth/stock')->assertOk()->assertJsonCount(10, 'units')
+            ->assertJsonPath('units.0.iccid', null);
+        $unit = PartnerStockUnit::findOrFail($stock->json('units.0.id'));
+        $stock->assertJsonPath('units.0.msisdn', $unit->esim->msisdn);
+    }
+
+    public function test_physical_bulk_allocation_still_requires_iccid(): void
+    {
+        $partner = $this->partner();
+        $order = $this->bulk($partner, 'physical');
+        $this->inventory(9, ['sim_type' => 'physical', 'qr_code_data' => null]);
+        $this->inventory(1, ['sim_type' => 'physical', 'qr_code_data' => null, 'iccid' => null]);
+
+        $this->pay($order)->assertOk();
+        $this->assertSame('paid', $order->fresh()->status);
+        $this->assertDatabaseCount('partner_stock_units', 0);
+
+        $this->inventory(1, ['sim_type' => 'physical', 'qr_code_data' => null]);
+        $this->asPartner($partner);
+        $this->getJson('/api/partner-auth/stock')->assertOk()->assertJsonPath('counts.available', 10);
+        $this->assertSame('fulfilled', $order->fresh()->status);
     }
 
     public function test_recycling_partner_stock_returns_it_to_general_inventory_and_counts_once(): void

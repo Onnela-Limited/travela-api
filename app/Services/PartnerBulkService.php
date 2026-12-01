@@ -12,6 +12,8 @@ use Illuminate\Validation\ValidationException;
 
 class PartnerBulkService
 {
+    public const MAX_DISCOUNT_BPS = 5000;
+
     public function __construct(private PartnerSalesService $money) {}
 
     public function eligible(PartnerApplication $application): void
@@ -24,12 +26,6 @@ class PartnerBulkService
         return $application->status === 'approved' && in_array(data_get($application->application_payload, 'type'), ['hotel', 'tour_operator', 'event_organiser', 'airline'], true);
     }
 
-    public function rate(PartnerApplication $application): ?int
-    {
-        $value = config('partners.bulk_discount_bps.'.data_get($application->application_payload, 'type'));
-        return is_int($value) && $value >= 0 && $value <= 5000 ? $value : null;
-    }
-
     public function catalogBundle(Bundle $bundle): bool
     {
         $price = $this->money->cents((string) $bundle->price_usd);
@@ -38,14 +34,15 @@ class PartnerBulkService
 
     public function catalog(PartnerApplication $application): array
     {
-        $this->eligible($application); $rate = $this->rate($application);
+        $this->eligible($application);
+        $rate = $application->bulk_discount_bps ?? 0;
         return ['discountBps' => $rate, 'minimum' => 2, 'maximum' => 500,
             'paymentInstructions' => 'Pay through secure online checkout. After payment is confirmed, matching SIMs are allocated automatically and appear in Stock.',
             'bundles' => Bundle::where('active', true)->orderBy('id')->get()->filter(fn ($bundle) => $this->catalogBundle($bundle))->map(function ($bundle) use ($rate) {
                 $price = $this->money->cents((string) $bundle->price_usd);
-                $unit = $rate === null ? null : $price - intdiv($price * $rate + 5000, 10000);
+                $unit = $price - intdiv($price * $rate + 5000, 10000);
                 return ['id' => (string) $bundle->id, 'name' => $bundle->name, 'catalogUnit' => $this->money->money($price),
-                    'unit' => $unit === null ? null : $this->money->money($unit), 'validityDays' => BundleValidity::DAYS];
+                    'unit' => $this->money->money($unit), 'validityDays' => BundleValidity::DAYS];
             })->values()->all()];
     }
 
@@ -70,8 +67,8 @@ class PartnerBulkService
             $existing = PartnerBulkOrder::where('partner_application_id', $application->id)->where('request_key', strtolower($data['request_key']))->first();
             if ($existing) return $existing;
             $bundle = Bundle::whereKey($data['bundle_id'])->lockForUpdate()->first();
-            $rate = $this->rate($application);
-            if (! $bundle || ! $this->catalogBundle($bundle) || $rate === null) throw ValidationException::withMessages(['bundle_id' => 'Choose an available bundle with an agreed business rate.']);
+            $rate = $application->bulk_discount_bps ?? 0;
+            if (! $bundle || ! $this->catalogBundle($bundle)) throw ValidationException::withMessages(['bundle_id' => 'Choose an available bundle.']);
             $catalog = $this->money->cents((string) $bundle->price_usd);
             $unit = $catalog - intdiv($catalog * $rate + 5000, 10000);
             $total = $unit * (int) $data['quantity'];

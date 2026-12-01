@@ -57,6 +57,7 @@ class PartnerBulkTest extends TestCase
         });
         Schema::create('kycs', function (Blueprint $t) { $t->id(); $t->integer('user_id'); $t->text('passport_id_encrypted')->nullable(); $t->string('passport_country')->nullable(); });
         (require database_path('migrations/2026_10_31_000003_create_partner_bulk_orders.php'))->up();
+        (require database_path('migrations/2026_12_01_000001_add_bulk_discount_to_partner_applications.php'))->up();
         $this->bundle = Bundle::create(['name' => 'Tanzania 10GB', 'price_usd' => '20.00', 'active' => true, 'sim_bundle_id' => 42, 'network_id' => 1, 'data_mb' => 10240]);
     }
 
@@ -195,14 +196,45 @@ class PartnerBulkTest extends TestCase
         $this->assertSame('pending', Order::findOrFail($bulk->fresh()->payment_order_id)->payment_status);
     }
 
-    public function test_negotiated_rates_must_be_configured_and_original_order_prices_are_preserved(): void
+    public function test_bulk_discount_defaults_to_zero_and_admin_updates_only_future_orders(): void
     {
-        $this->asPartner($this->partner('airline'));
-        $this->getJson('/api/partner-auth/bulk/catalog')->assertJsonPath('discountBps',null);
-        $this->postJson('/api/partner-auth/bulk',$this->payload())->assertUnprocessable();
-        $order = $this->bulk($this->partner());
-        config(['partners.bulk_discount_bps.hotel'=>1000]); $this->bundle->update(['price_usd'=>'99.00']);
-        $this->assertSame(19000,$order->fresh()->total_cents); $this->assertSame(1900,$order->fresh()->unit_cents);
+        $partner = $this->partner('airline', discountBps: null);
+        $other = $this->partner('hotel', discountBps: null);
+        $url = '/api/admin/partner-applications/'.$partner->id.'/bulk-discount';
+        $change = ['discount_bps' => 825, 'expected_discount_bps' => 0];
+        $this->asPartner($partner);
+        $this->getJson('/api/partner-auth/bulk/catalog')->assertOk()->assertJsonPath('discountBps', 0)
+            ->assertJsonPath('bundles.0.unit', '20.00');
+        $oldOrderId = $this->postJson('/api/partner-auth/bulk', $this->payload('200.00'))->assertOk()
+            ->assertJsonPath('order.discountBps', 0)->json('order.id');
+        $this->patchJson($url, $change)->assertUnauthorized();
+        Sanctum::actingAs(User::factory()->create(['role' => 'agent']));
+        $this->patchJson($url, $change)->assertForbidden();
+
+        $this->admin();
+        $this->patchJson($url, [...$change, 'discount_bps' => -1])->assertUnprocessable();
+        $this->patchJson($url, [...$change, 'discount_bps' => 5001])->assertUnprocessable();
+        $this->patchJson($url, $change)->assertOk()->assertJsonPath('bulkDiscountBps', 825);
+        $this->patchJson($url, $change)->assertOk();
+        $this->patchJson($url, [...$change, 'discount_bps' => 1000])->assertConflict();
+
+        $this->asPartner($other);
+        $this->getJson('/api/partner-auth/bulk/catalog')->assertOk()->assertJsonPath('discountBps', 0);
+        $this->asPartner($partner);
+        $this->getJson('/api/partner-auth/bulk/catalog')->assertOk()->assertJsonPath('discountBps', 825)
+            ->assertJsonPath('bundles.0.unit', '18.35');
+        $this->postJson('/api/partner-auth/bulk', $this->payload('200.00'))->assertUnprocessable();
+        $newOrderId = $this->postJson('/api/partner-auth/bulk', $this->payload('183.50'))->assertOk()
+            ->assertJsonPath('order.discountBps', 825)->assertJsonPath('order.total', '183.50')->json('order.id');
+        $this->postJson('/api/partner-auth/bulk/'.$newOrderId.'/checkout', [])->assertOk();
+        $this->assertSame('183.50', Order::findOrFail(PartnerBulkOrder::findOrFail($newOrderId)->payment_order_id)->total_amount);
+
+        $this->patchJson($url, ['discount_bps' => 0, 'expected_discount_bps' => 825])
+            ->assertOk()->assertJsonPath('bulkDiscountBps', 0);
+        $this->asPartner($partner);
+        $this->getJson('/api/partner-auth/bulk/catalog')->assertOk()->assertJsonPath('discountBps', 0);
+        $this->assertSame(20000, PartnerBulkOrder::findOrFail($oldOrderId)->total_cents);
+        $this->assertSame(18350, PartnerBulkOrder::findOrFail($newOrderId)->total_cents);
     }
 
     public function test_admin_endpoints_reject_partner_tokens_and_non_admin_accounts(): void
@@ -538,9 +570,9 @@ class PartnerBulkTest extends TestCase
         $this->asPartner($p);$this->getJson('/api/partner-auth/notifications')->assertOk()->assertJsonPath('unread',2);
     }
 
-    private function partner(string $type='hotel',string $status='approved'): PartnerApplication
+    private function partner(string $type='hotel',string $status='approved',?int $discountBps=500): PartnerApplication
     {
-        return PartnerApplication::create(['submission_key'=>(string)Str::uuid(),'reference'=>'TP-'.Str::uuid(),'status'=>$status,'application_payload'=>['type'=>$type,'profile'=>['displayName'=>'Test hotel','email'=>'bulk-'.Str::uuid().'@example.test']],'documents'=>[],'submitted_at'=>now()]);
+        return PartnerApplication::create(['submission_key'=>(string)Str::uuid(),'reference'=>'TP-'.Str::uuid(),'status'=>$status,'application_payload'=>['type'=>$type,'profile'=>['displayName'=>'Test hotel','email'=>'bulk-'.Str::uuid().'@example.test']],'documents'=>[],'submitted_at'=>now(), ...($discountBps === null ? [] : ['bulk_discount_bps' => $discountBps])]);
     }
     private function asPartner(PartnerApplication $p): void
     {

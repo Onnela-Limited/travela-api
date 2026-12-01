@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\PartnerApplication;
 use App\Models\PartnerApplicationReview;
+use App\Services\PartnerBulkService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -36,6 +37,30 @@ class PartnerApplicationReviewController extends Controller
     public function show(PartnerApplication $application): JsonResponse
     {
         return response()->json(['application' => $this->detail($application)])->header('Cache-Control', 'no-store');
+    }
+
+    public function updateBulkDiscount(Request $request, PartnerApplication $application, PartnerBulkService $bulk): JsonResponse
+    {
+        $range = ['required', 'integer', 'min:0', 'max:'.PartnerBulkService::MAX_DISCOUNT_BPS];
+        $data = $request->validate([
+            'discount_bps' => $range,
+            'expected_discount_bps' => $range,
+        ]);
+
+        $rate = DB::transaction(function () use ($application, $bulk, $data) {
+            $current = PartnerApplication::whereKey($application->id)->lockForUpdate()->firstOrFail();
+            $bulk->eligible($current);
+            $rate = (int) $data['discount_bps'];
+            if ($rate !== $current->bulk_discount_bps) {
+                abort_if($current->bulk_discount_bps !== (int) $data['expected_discount_bps'], 409,
+                    'This discount changed. Reload the partner application before saving.');
+                $current->update(['bulk_discount_bps' => $rate]);
+            }
+
+            return $rate;
+        }, 3);
+
+        return response()->json(['bulkDiscountBps' => $rate])->header('Cache-Control', 'no-store');
     }
 
     public function document(PartnerApplication $application, string $kind): StreamedResponse
@@ -104,6 +129,8 @@ class PartnerApplicationReviewController extends Controller
     {
         return [
             ...$this->summary($application),
+            'bulkDiscountBps' => $application->bulk_discount_bps ?? 0,
+            'canSetBulkDiscount' => app(PartnerBulkService::class)->isEligible($application),
             'details' => $application->application_payload,
             'documents' => array_keys($application->documents ?? []),
             'reviewMessage' => $application->review_message,

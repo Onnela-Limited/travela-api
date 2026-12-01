@@ -31,6 +31,7 @@ Route::prefix('admin/partner-applications')->middleware(['auth:sanctum', 'admin'
     Route::get('/{application}', [\App\Http\Controllers\Api\Admin\PartnerApplicationReviewController::class, 'show'])->whereNumber('application');
     Route::get('/{application}/documents/{kind}', [\App\Http\Controllers\Api\Admin\PartnerApplicationReviewController::class, 'document'])->whereNumber('application');
     Route::post('/{application}/review', [\App\Http\Controllers\Api\Admin\PartnerApplicationReviewController::class, 'review'])->whereNumber('application');
+    Route::patch('/{application}/bulk-discount', [\App\Http\Controllers\Api\Admin\PartnerApplicationReviewController::class, 'updateBulkDiscount'])->whereNumber('application');
 });
 
 Route::get('/public/partner-referrals/{code}', [\App\Http\Controllers\Api\PartnerReferralController::class, 'resolve'])->middleware('throttle:120,1');

@@ -18,6 +18,7 @@ class PartnerApplication extends Model
             'submitted_at' => 'datetime',
             'reviewed_at' => 'datetime',
             'review_version' => 'integer',
+            'bulk_discount_bps' => 'integer',
             'review_message' => 'encrypted',
         ];
     }

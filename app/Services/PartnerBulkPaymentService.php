@@ -109,6 +109,38 @@ class PartnerBulkPaymentService
         }, 3);
     }
 
+    public function stockAlerts(PartnerBulkService $inventory): array
+    {
+        $orders = PartnerBulkOrder::query()
+            ->useWritePdo()
+            ->whereIn('status', ['paid', 'approved'])
+            ->whereNotNull('payment_order_id')
+            ->with(['application', 'paymentOrder'])
+            ->lazyByIdDesc();
+        $alerts = [];
+        $availableByStock = [];
+
+        foreach ($orders as $order) {
+            if (! $order->application || ! $inventory->isEligible($order->application)
+                || ! $this->paymentIsClear($order, $order->paymentOrder)) {
+                continue;
+            }
+
+            $stock = $order->network_id.':'.$order->sim_type;
+            $availableByStock[$stock] ??= $inventory->inventory($order)->useWritePdo()->count();
+            $alerts[] = [
+                'id' => (string) $order->id,
+                'reference' => $order->reference,
+                'bundle' => $order->bundle_name,
+                'simType' => $order->sim_type,
+                'quantity' => $order->quantity,
+                'available' => $availableByStock[$stock],
+            ];
+        }
+
+        return $alerts;
+    }
+
     public function retryStock(?int $partnerId = null): int
     {
         $fulfilled = 0;

@@ -67,6 +67,7 @@ Route::middleware(\App\Http\Middleware\AuthenticatePartnerSession::class)->prefi
 });
 Route::prefix('admin/partner-bulk')->middleware(['auth:sanctum', 'admin'])->group(function () {
     Route::get('/', [\App\Http\Controllers\Api\PartnerBulkController::class, 'adminIndex']);
+    Route::get('/stock-alerts', [\App\Http\Controllers\Api\PartnerBulkController::class, 'adminStockAlerts']);
     Route::get('/{bulk}', [\App\Http\Controllers\Api\PartnerBulkController::class, 'show'])->whereNumber('bulk');
     Route::post('/{bulk}/review', [\App\Http\Controllers\Api\PartnerBulkController::class, 'review'])->whereNumber('bulk');
 });

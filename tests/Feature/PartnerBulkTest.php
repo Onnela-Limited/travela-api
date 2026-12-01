@@ -254,7 +254,25 @@ class PartnerBulkTest extends TestCase
         $this->assertDatabaseCount('partner_stock_units', 0);
         $this->assertSame(0, Esim::whereNotNull('partner_bulk_order_id')->count());
 
+        $alerts = '/api/admin/partner-bulk/stock-alerts';
+        $this->getJson($alerts)->assertUnauthorized();
+        $unpaid = $this->bulk($partner);
+        Sanctum::actingAs(User::factory()->create(['role' => 'agent']));
+        $this->getJson($alerts)->assertForbidden();
+        $this->admin();
+        $this->inventory(1, ['sim_type' => 'physical']);
+        foreach (range(1, 2) as $attempt) {
+            $this->getJson($alerts)->assertOk()->assertJsonCount(1, 'alerts')
+                ->assertJsonPath('alerts.0.id', (string) $order->id)
+                ->assertJsonPath('alerts.0.quantity', 10)
+                ->assertJsonPath('alerts.0.available', 9);
+        }
+        $this->assertSame('pending_payment', $unpaid->fresh()->status);
+
         $this->inventory(1);
+        $this->getJson($alerts)->assertOk()->assertJsonCount(1, 'alerts')
+            ->assertJsonPath('alerts.0.available', 10);
+        $this->assertSame('paid', $order->fresh()->status);
         $this->asPartner($this->partner());
         $this->getJson('/api/partner-auth/stock')->assertOk()->assertJsonPath('counts.available', 0);
         $this->assertSame('paid', $order->fresh()->status);
@@ -263,6 +281,8 @@ class PartnerBulkTest extends TestCase
         $this->getJson('/api/partner-auth/stock')->assertOk()->assertJsonPath('counts.available', 10);
         $this->assertSame('fulfilled', $order->fresh()->status);
         $this->assertDatabaseCount('partner_stock_units', 10);
+        $this->admin();
+        $this->getJson($alerts)->assertOk()->assertExactJson(['alerts' => []]);
     }
 
 

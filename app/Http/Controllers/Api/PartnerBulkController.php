@@ -64,6 +64,11 @@ class PartnerBulkController extends Controller
         $page = PartnerBulkOrder::when($filter, fn ($q) => $q->where('status', $filter))->latest('id')->paginate(20);
         return $this->json(['orders' => $page->getCollection()->map(fn ($o) => $service->summary($o))->all(), 'pagination' => $this->pagination($page)]);
     }
+    public function adminStockAlerts(PartnerBulkPaymentService $payments, PartnerBulkService $inventory): JsonResponse
+    {
+        return $this->json(['alerts' => $payments->stockAlerts($inventory)]);
+    }
+
     public function show(PartnerBulkOrder $bulk, PartnerBulkService $service): JsonResponse
     {
         $application = PartnerApplication::findOrFail($bulk->partner_application_id);

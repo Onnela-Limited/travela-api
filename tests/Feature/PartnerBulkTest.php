@@ -277,6 +277,50 @@ class PartnerBulkTest extends TestCase
         $this->assertSame(0,Esim::availableForAssignment()->where('sim_type','esim')->where('provider_status','active')->where('network_id',1)->whereNotNull('qr_code_data')->count());
     }
 
+    public function test_recycling_partner_stock_returns_it_to_general_inventory_and_counts_once(): void
+    {
+        (require database_path('migrations/2026_11_30_000001_create_number_recycle_history.php'))->up();
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-11-30 21:05:00', 'UTC'));
+        $partner = $this->partner();
+        $bulk = $this->fulfilled($partner);
+        $unit = PartnerStockUnit::where('partner_bulk_order_id', $bulk->id)->firstOrFail();
+        $guest = $this->guest();
+        $this->asPartner($partner);
+        $this->assign($unit, $guest)->assertOk();
+        $unit->refresh();
+        $admin = $this->admin();
+        $url = '/api/admin/user-esims/'.$unit->user_esim_id.'/recycle';
+
+        $this->postJson($url)->assertUnprocessable();
+        $payload = ['ready_for_reassignment' => true, 'reason' => 'Carrier cleared for reuse'];
+        $eventId = $this->postJson($url, $payload)->assertOk()->json('id');
+        $next = UserEsim::create(['esim_id' => $unit->esim_id, 'user_id' => User::factory()->create()->id]);
+        $this->postJson($url, $payload)->assertOk()->assertJsonPath('id', $eventId);
+        $this->assertDatabaseHas('user_esims', ['id' => $next->id]);
+        $next->delete();
+
+        $this->assertDatabaseMissing('user_esims', ['id' => $unit->user_esim_id]);
+        $this->assertDatabaseMissing('partner_stock_units', ['id' => $unit->id]);
+        $this->assertDatabaseHas('number_recycle_history', [
+            'id' => $eventId,
+            'user_esim_id' => $unit->user_esim_id,
+            'former_user_id' => $guest->id,
+            'recycled_by' => $admin->id,
+            'partner_bulk_order_id' => $bulk->id,
+            'reason' => $payload['reason'],
+        ]);
+        $this->assertDatabaseHas('partner_bulk_events', ['stock_unit_id' => $unit->id, 'action' => 'recycled']);
+        $this->assertDatabaseHas('esims', ['id' => $unit->esim_id, 'sale_status' => 'available', 'partner_bulk_order_id' => null]);
+        $this->assertTrue(Esim::availableForAssignment()->whereKey($unit->esim_id)->exists());
+        $this->getJson('/api/admin/partner-bulk/'.$bulk->id)->assertOk()->assertJsonPath('order.allocated', $bulk->quantity);
+        $this->getJson('/api/admin/user-esims/recycle-report?month=2026-11')->assertOk()->assertJsonPath('count', 0);
+        $this->getJson('/api/admin/user-esims/recycle-report?month=2026-12')->assertOk()->assertJsonPath('count', 1);
+
+        Sanctum::actingAs($guest);
+        $this->postJson($url, $payload)->assertForbidden();
+        $this->getJson('/api/admin/user-esims/recycle-report')->assertForbidden();
+    }
+
     public function test_retained_partner_stock_cannot_be_reassigned_by_the_retail_model(): void
     {
         $o=$this->fulfilled($this->partner()); $unit=PartnerStockUnit::where('partner_bulk_order_id',$o->id)->first();

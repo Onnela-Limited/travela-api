@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\Admin\EsimController as AdminEsimController;
 use App\Http\Controllers\Api\Admin\EsimImportBatchController;
 use App\Http\Controllers\Api\Admin\EsimImportItemController;
 use App\Http\Controllers\Api\AdminUserEsimController;
+use App\Http\Controllers\Admin\NumberRecycleController;
 use App\Http\Controllers\Api\AgentOrderLookupController;
 use App\Http\Controllers\Api\EsimController;
 use App\Http\Controllers\Api\EsimLookupController;
@@ -115,6 +116,8 @@ Route::prefix('admin')->middleware(['auth:sanctum', 'admin'])->group(function ()
     Route::get('/user-esims/counts', [AdminUserEsimController::class, 'userEsimCounts']);
     Route::post('/user-esims', [AdminUserEsimController::class, 'store']);
     Route::delete('/user-esims/{id}', [AdminUserEsimController::class, 'destroy']);
+    Route::post('/user-esims/{id}/recycle', [NumberRecycleController::class, 'store'])->whereNumber('id');
+    Route::get('/user-esims/recycle-report', [NumberRecycleController::class, 'monthly']);
     Route::post('/user-esims/sync-from-vodacom', [AdminUserEsimController::class, 'syncFromVodacom']);
 
     Route::post('/customers/{user}/bundle-recharges', [\App\Http\Controllers\Admin\CustomerBundleRechargeController::class, 'store']);

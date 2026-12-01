@@ -72,8 +72,10 @@ class PartnerBulkController extends Controller
             'id' => (string) $e->id, 'actor' => $e->actor_type.' #'.$e->actor_id, 'action' => $e->action,
             'message' => $e->message === null ? null : Crypt::decryptString($e->message), 'createdAt' => \Illuminate\Support\Carbon::parse($e->created_at)->toIso8601String(),
         ])->all();
+        $allocated = PartnerStockUnit::where('partner_bulk_order_id', $bulk->id)->count()
+            + collect($events)->where('action', 'recycled')->count();
         return $this->json(['order' => [...$summary, 'applicationId' => $application->id, 'partner' => data_get($application->application_payload, 'profile.displayName', ''),
-            'readyInventory' => $service->inventory($bulk)->count(), 'allocated' => PartnerStockUnit::where('partner_bulk_order_id', $bulk->id)->count(), 'history' => $events]]);
+            'readyInventory' => $service->inventory($bulk)->count(), 'allocated' => $allocated, 'history' => $events]]);
     }
     public function checkout(Request $request, int $bulk): JsonResponse
     {

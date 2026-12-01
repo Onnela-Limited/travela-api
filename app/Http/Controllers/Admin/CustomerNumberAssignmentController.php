@@ -33,6 +33,11 @@ class CustomerNumberAssignmentController extends Controller
                     && (int) $existing->previous_user_esim_id === (int) $data['previous_user_esim_id'], 409, 'This request was used for a different assignment.');
                 return $existing;
             }
+            abort_if(
+                DB::table('number_recycle_history')->where('number_assignment_request_id', $data['request_id'])->exists(),
+                409,
+                'The assignment for this request has been recycled.'
+            );
             $previous = UserEsim::with('esim')->where('user_id', $user->id)->lockForUpdate()->findOrFail($data['previous_user_esim_id']);
             $this->requireEsim($previous);
             $candidate = $this->availableQuery($previous)->whereKey($data['esim_id'])->lockForUpdate()->first();

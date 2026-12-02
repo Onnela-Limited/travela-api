@@ -424,12 +424,12 @@ class PartnerBulkTest extends TestCase
         $this->assign($u,$guest)->assertConflict(); $this->assertDatabaseCount('orders',2); Http::assertNotSent(fn ($request)=>str_contains($request->url(),'/api/recharge')); Mail::assertSent(\App\Mail\PartnerUpdateMail::class,2); Mail::assertSentCount(2);
     }
 
-    public function test_assignment_rejects_unverified_missing_details_existing_sim_and_no_guest_confirmation(): void
+    public function test_assignment_rejects_unverified_missing_details_and_existing_sim(): void
     {
         $p=$this->partner(); $o=$this->fulfilled($p); $u=PartnerStockUnit::where('partner_bulk_order_id',$o->id)->first();
         $guest=$this->guest(); $guest->update(['email_verified_at'=>null]); $this->asPartner($p); $this->assign($u,$guest)->assertUnprocessable();
         $guest->update(['email_verified_at'=>now()]); DB::table('kycs')->where('user_id',$guest->id)->delete(); $this->assign($u,$guest)->assertUnprocessable();
-        $good=$this->guest(); $this->assign($u,$good,['guest_confirmed'=>false])->assertUnprocessable();
+        $good=$this->guest();
         $this->assign($u,$good,['arrival'=>'2020-01-01'])->assertUnprocessable();
         $this->inventory(1,['sim_type'=>'physical']); $free=Esim::whereNull('partner_bulk_order_id')->first(); UserEsim::create(['user_id'=>$good->id,'esim_id'=>$free->id]);
         $this->assign($u,$good)->assertUnprocessable(); $this->assertDatabaseCount('orders',1);
@@ -639,6 +639,6 @@ class PartnerBulkTest extends TestCase
     }
     private function assign(PartnerStockUnit $u,User $guest,array $patch=[])
     {
-        return $this->postJson('/api/partner-auth/stock/'.$u->id.'/assign',['expected_version'=>0,'name'=>'Synthetic traveller','email'=>$guest->email,'arrival'=>now('Africa/Dar_es_Salaam')->addDays(2)->toDateString(),'country'=>'TZ','guest_confirmed'=>true,...$patch]);
+        return $this->postJson('/api/partner-auth/stock/'.$u->id.'/assign',['expected_version'=>0,'name'=>'Synthetic traveller','email'=>$guest->email,'arrival'=>now('Africa/Dar_es_Salaam')->addDays(2)->toDateString(),'country'=>'TZ',...$patch]);
     }
 }

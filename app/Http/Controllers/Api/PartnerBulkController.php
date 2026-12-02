@@ -48,7 +48,7 @@ class PartnerBulkController extends Controller
     {
         $data = $request->validate(['expected_version' => ['required', 'integer', 'min:0'], 'name' => ['required', 'string', 'max:150'], 'email' => ['required', 'email', 'max:254'],
             'arrival' => ['required', 'date_format:Y-m-d', 'after_or_equal:'.now('Africa/Dar_es_Salaam')->toDateString()],
-            'country' => ['required', 'string', 'regex:/^[A-Z]{2}$/'], 'guest_confirmed' => ['accepted']]);
+            'country' => ['required', 'string', 'regex:/^[A-Z]{2}$/']]);
         $data['team_actor']=$request->attributes->get('partner_team_member')?->id;
         return $this->json(['unit' => $service->stock($service->assign($request->attributes->get('partner_application'), $unit, $data))]);
     }

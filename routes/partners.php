@@ -34,6 +34,11 @@ Route::prefix('admin/partner-applications')->middleware(['auth:sanctum', 'admin'
     Route::patch('/{application}/bulk-discount', [\App\Http\Controllers\Api\Admin\PartnerApplicationReviewController::class, 'updateBulkDiscount'])->whereNumber('application');
 });
 
+Route::prefix('public/partner-stock-invitation')->group(function () {
+    Route::post('/preview', [\App\Http\Controllers\Api\PartnerStockInvitationController::class, 'preview'])->middleware('throttle:30,1');
+    Route::post('/claim', [\App\Http\Controllers\Api\PartnerStockInvitationController::class, 'claim'])->middleware('throttle:10,1');
+});
+
 Route::get('/public/partner-referrals/{code}', [\App\Http\Controllers\Api\PartnerReferralController::class, 'resolve'])->middleware('throttle:120,1');
 Route::middleware(\App\Http\Middleware\AuthenticatePartnerSession::class)->prefix('partner-auth')->group(function () {
     Route::get('/referral', [\App\Http\Controllers\Api\PartnerReferralController::class, 'show'])->middleware(\App\Http\Middleware\AuthorizePartnerRole::class.':owner,manager');

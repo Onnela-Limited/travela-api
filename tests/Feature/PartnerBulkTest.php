@@ -25,6 +25,7 @@ class PartnerBulkTest extends TestCase
         });
         (require database_path('migrations/0001_01_01_000000_create_users_table.php'))->up();
         Schema::table('users', fn (Blueprint $t) => $t->string('role')->default('user'));
+        (require database_path('migrations/2025_10_10_144743_add_email_verification_code_to_users_table.php'))->up();
         (require database_path('migrations/2025_10_05_114523_create_personal_access_tokens_table.php'))->up();
         foreach (['2026_10_25_000001_create_partner_applications_table', '2026_10_26_000001_add_partner_authentication'] as $m) (require database_path("migrations/$m.php"))->up();
         (require database_path('migrations/2026_11_01_000001_create_partner_teams.php'))->up();
@@ -55,9 +56,10 @@ class PartnerBulkTest extends TestCase
             $t->id(); $t->integer('user_id'); $t->integer('esim_id')->unique(); $t->integer('bundle_id')->nullable(); $t->integer('order_id')->nullable(); $t->integer('order_item_id')->nullable();
             $t->timestamp('device_activated_at')->nullable(); $t->timestamp('physical_issued_at')->nullable(); $t->timestamps();
         });
-        Schema::create('kycs', function (Blueprint $t) { $t->id(); $t->integer('user_id'); $t->text('passport_id_encrypted')->nullable(); $t->string('passport_country')->nullable(); });
+        Schema::create('kycs', function (Blueprint $t) { $t->id(); $t->integer('user_id'); $t->text('passport_id_encrypted')->nullable(); $t->string('passport_country')->nullable(); $t->string('nationality')->nullable(); $t->date('arrival_date')->nullable(); $t->date('departure_date')->nullable(); $t->timestamps(); });
         (require database_path('migrations/2026_10_31_000003_create_partner_bulk_orders.php'))->up();
         (require database_path('migrations/2026_12_01_000001_add_bulk_discount_to_partner_applications.php'))->up();
+        (require database_path('migrations/2026_12_02_000001_add_partner_stock_invitations.php'))->up();
         $this->bundle = Bundle::create(['name' => 'Tanzania 10GB', 'price_usd' => '20.00', 'active' => true, 'sim_bundle_id' => 42, 'network_id' => 1, 'data_mb' => 10240]);
     }
 
@@ -363,6 +365,7 @@ class PartnerBulkTest extends TestCase
         $guest = $this->guest();
         $this->asPartner($partner);
         $this->assign($unit, $guest)->assertOk();
+        $this->claimInvitation()->assertOk();
         $unit->refresh();
         $admin = $this->admin();
         $url = '/api/admin/user-esims/'.$unit->user_esim_id.'/recycle';
@@ -413,20 +416,105 @@ class PartnerBulkTest extends TestCase
         $this->review($o,'paid',1,$this->payment())->assertUnprocessable();
     }
 
-    public function test_assignment_creates_a_real_prepaid_customer_order_and_keeps_guest_details_encrypted(): void
+    public function test_invited_guest_claims_a_real_prepaid_order_through_checkout(): void
     {
-        $p=$this->partner(); $o=$this->fulfilled($p); $u=PartnerStockUnit::where('partner_bulk_order_id',$o->id)->first(); $guest=$this->guest(); $this->asPartner($p);
-        $this->assign($u,$guest)->assertOk()->assertJsonPath('unit.state','assigned')->assertJsonPath('unit.version',1)->assertJsonPath('unit.bundleReady',false);
-        $this->assertSame($guest->id,$u->fresh()->user_id); $this->assertSame(1,UserEsim::where('user_id',$guest->id)->count());
-        $order=Order::findOrFail($u->fresh()->order_id); $this->assertSame('partner_prepaid',$order->payment_gateway); $this->assertSame('0.00',$order->total_amount); $this->assertSame(1900,$order->metadata['prepaid_unit_cents']); $this->assertSame(190.0,(float)Order::sum('total_amount'));
-        $this->assertSame(1,$order->metadata['pricing_version']); $this->assertSame(30,$order->orderItems->first()->validity_days);
-        $this->assertStringNotContainsString($guest->email,DB::table('partner_stock_units')->where('id',$u->id)->value('guest'));
-        $this->assign($u,$guest)->assertConflict(); $this->assertDatabaseCount('orders',2); Http::assertNotSent(fn ($request)=>str_contains($request->url(),'/api/recharge')); Mail::assertSent(\App\Mail\PartnerUpdateMail::class,2); Mail::assertSentCount(2);
+        $partner = $this->partner();
+        $bulk = $this->fulfilled($partner);
+        $unit = PartnerStockUnit::where('partner_bulk_order_id', $bulk->id)->firstOrFail();
+        $guest = new User(['email' => 'new-traveller@example.test']);
+        $this->asPartner($partner);
+
+        $this->assign($unit, $guest)->assertOk()->assertJsonPath('unit.state', 'invited')
+            ->assertJsonPath('unit.version', 1)->assertJsonPath('invitationSent', true);
+        $this->getJson('/api/partner-auth/stock?filter=unassigned')->assertOk()->assertJsonPath('counts.invited', 1);
+        $this->assertDatabaseMissing('users', ['email' => $guest->email]);
+        $this->assertDatabaseCount('user_esims', 0);
+        $this->assertDatabaseCount('orders', 1);
+
+        $token = $this->latestInvitationToken();
+        $this->assertSame(hash('sha256', $token), $unit->fresh()->invite_token_hash);
+        $this->assertStringNotContainsString($guest->email, DB::table('partner_stock_units')->where('id', $unit->id)->value('guest'));
+        $this->postJson('/api/public/partner-stock-invitation/preview', ['token' => $token])
+            ->assertOk()->assertJsonPath('name', 'Synthetic traveller')->assertJsonPath('email', $guest->email)
+            ->assertJsonPath('existingAccount', false);
+        $this->claimInvitation($token, ['accepted_legal' => false])->assertUnprocessable();
+        $response = $this->claimInvitation($token)->assertOk()->assertJsonPath('bundleReady', false);
+        $user = User::where('email', $guest->email)->firstOrFail();
+        $this->assertTrue($user->hasVerifiedEmail());
+        $this->assertSame('Tanzanian', $user->kyc->nationality);
+
+        $unit->refresh();
+        $this->assertSame($user->id, $unit->user_id);
+        $this->assertSame(2, $unit->version);
+        $this->assertNull($unit->invite_token_hash);
+        $this->assertDatabaseHas('user_esims', ['id' => $unit->user_esim_id, 'esim_id' => $unit->esim_id, 'user_id' => $user->id, 'bundle_id' => $bulk->bundle_id]);
+        $order = Order::findOrFail($response->json('orderId'));
+        $this->assertSame('partner_prepaid', $order->payment_gateway);
+        $this->assertSame('0.00', $order->total_amount);
+        $this->assertSame(1900, $order->metadata['prepaid_unit_cents']);
+        $this->assertSame($unit->user_esim_id, $order->metadata['user_esim_id']);
+        $this->assertSame(30, $order->orderItems->first()->validity_days);
+        $this->claimInvitation($token)->assertNotFound();
+        $this->assign($unit, $guest)->assertConflict();
+        $this->assertDatabaseCount('orders', 2);
+        Http::assertNotSent(fn ($request) => str_contains($request->url(), '/api/recharge'));
+        Mail::assertSent(\App\Mail\PartnerStockInvitationMail::class, fn ($mail) => $mail->hasTo($guest->email));
     }
 
-    public function test_assignment_rejects_unverified_missing_details_and_existing_sim(): void
+    public function test_resending_invitation_invalidates_old_link_and_existing_account_requires_password(): void
     {
-        $p=$this->partner(); $o=$this->fulfilled($p); $u=PartnerStockUnit::where('partner_bulk_order_id',$o->id)->first();
+        $partner = $this->partner();
+        $bulk = $this->fulfilled($partner);
+        $unit = PartnerStockUnit::where('partner_bulk_order_id', $bulk->id)->firstOrFail();
+        $guest = $this->guest();
+        $this->asPartner($partner);
+        $this->assign($unit, $guest)->assertOk();
+        $oldToken = $this->latestInvitationToken();
+        $this->travel(8)->days();
+        $this->postJson('/api/public/partner-stock-invitation/preview', ['token' => $oldToken])->assertNotFound();
+        $this->asPartner($partner);
+        $this->assign($unit, $guest, ['expected_version' => 1])->assertOk()->assertJsonPath('unit.version', 2);
+        $this->claimInvitation($oldToken)->assertNotFound();
+        $this->claimInvitation(null, ['password' => 'incorrect', 'password_confirmation' => 'incorrect'])->assertUnprocessable();
+        $this->assertDatabaseCount('user_esims', 0);
+        $this->claimInvitation()->assertOk()->assertJsonPath('user.id', $guest->id);
+        $this->assertDatabaseHas('user_esims', ['user_id' => $guest->id, 'esim_id' => $unit->esim_id]);
+    }
+
+    public function test_due_invitation_recharges_the_exact_reserved_esim(): void
+    {
+        (require database_path('migrations/2026_11_30_000001_create_number_recycle_history.php'))->up();
+        $this->travelTo(now('Africa/Dar_es_Salaam')->startOfDay()->addHours(12));
+        $partner = $this->partner();
+        $bulk = $this->fulfilled($partner);
+        $unit = PartnerStockUnit::where('partner_bulk_order_id', $bulk->id)->firstOrFail();
+        $guest = $this->guest();
+        $this->inventory(1);
+        $otherSim = Esim::whereNull('partner_bulk_order_id')->firstOrFail();
+        UserEsim::create(['user_id' => $guest->id, 'esim_id' => $otherSim->id]);
+        $this->asPartner($partner);
+        $this->assign($unit, $guest)->assertOk();
+
+        $this->mock(\App\Services\Esim\OrderRechargeService::class)
+            ->shouldReceive('rechargePaidOrder')->once()->andReturnUsing(function (Order $order) use ($unit, $bulk) {
+                $assignment = app(\App\Services\Esim\SimAssignmentService::class)->findAssignmentForOrder($order);
+                $this->assertSame($unit->esim_id, $assignment->esim_id);
+                $this->assertSame($bulk->bundle_id, $assignment->bundle_id);
+                $order->update(['recharge_status' => 'success', 'recharge_completed_at' => now()]);
+
+                return ['status' => 'success'];
+            });
+        $this->mock(\App\Services\Esim\EsimActivationEmailService::class)
+            ->shouldReceive('sendIfEligible')->once()->withArgs(fn (UserEsim $assignment) => $assignment->esim_id === $unit->esim_id)->andReturn(true);
+
+        $this->claimInvitation(null, ['activation_date' => now('Africa/Dar_es_Salaam')->toDateString()])
+            ->assertOk()->assertJsonPath('bundleReady', true);
+        $this->assertSame(2, UserEsim::where('user_id', $guest->id)->count());
+    }
+
+    public function test_physical_assignment_rejects_unverified_missing_details_and_existing_sim(): void
+    {
+        $p=$this->partner(); $o=$this->fulfilled($p,'physical'); $u=PartnerStockUnit::where('partner_bulk_order_id',$o->id)->first();
         $guest=$this->guest(); $guest->update(['email_verified_at'=>null]); $this->asPartner($p); $this->assign($u,$guest)->assertUnprocessable();
         $guest->update(['email_verified_at'=>now()]); DB::table('kycs')->where('user_id',$guest->id)->delete(); $this->assign($u,$guest)->assertUnprocessable();
         $good=$this->guest();
@@ -449,6 +537,7 @@ class PartnerBulkTest extends TestCase
     public function test_installation_and_expiry_are_derived_from_actual_customer_and_recharge_records(): void
     {
         $p=$this->partner(); $o=$this->fulfilled($p); $u=PartnerStockUnit::where('partner_bulk_order_id',$o->id)->first(); $this->asPartner($p); $this->assign($u,$this->guest())->assertOk();
+        $this->claimInvitation()->assertOk();
         UserEsim::whereKey($u->fresh()->user_esim_id)->update(['device_activated_at'=>now()]);
         $this->getJson('/api/partner-auth/stock?filter=assigned')->assertJsonPath('units.0.state','installed');
         Order::whereKey($u->fresh()->order_id)->update(['recharge_status'=>'success','recharge_completed_at'=>now()->subDays(31)]);
@@ -580,8 +669,9 @@ class PartnerBulkTest extends TestCase
         $this->withToken($token)->getJson('/api/partner-auth/stock')->assertOk();
         $unit=PartnerStockUnit::where('partner_bulk_order_id',$order->id)->firstOrFail();
         $this->assign($unit,$guest,['team_actor'=>999])->assertOk();
-        $this->postJson('/api/partner-auth/stock/'.$unit->id.'/handover',['expected_version'=>1,'handover_confirmed'=>true])->assertOk();
-        foreach(['assigned','handed_over'] as $action){$event=DB::table('partner_bulk_events')->where('action',$action)->sole();$this->assertSame('staff',$event->actor_type);$this->assertSame($member->id,$event->actor_id);}
+        $this->claimInvitation()->assertOk();
+        $this->postJson('/api/partner-auth/stock/'.$unit->id.'/handover',['expected_version'=>2,'handover_confirmed'=>true])->assertOk();
+        foreach(['invited','handed_over'] as $action){$event=DB::table('partner_bulk_events')->where('action',$action)->sole();$this->assertSame('staff',$event->actor_type);$this->assertSame($member->id,$event->actor_id);}
         $this->postJson('/api/partner-auth/bulk',$this->payload())->assertForbidden();
     }
 
@@ -637,6 +727,28 @@ class PartnerBulkTest extends TestCase
     {
         $u=User::factory()->create(['role'=>'user','email_verified_at'=>now()]); DB::table('kycs')->insert(['user_id'=>$u->id,'passport_id_encrypted'=>'ENCRYPTED_TEST','passport_country'=>'TZ']); return $u;
     }
+    private function latestInvitationToken(): string
+    {
+        $mail = Mail::sent(\App\Mail\PartnerStockInvitationMail::class)->last();
+        parse_str((string) parse_url($mail->checkoutUrl, PHP_URL_FRAGMENT), $params);
+
+        return $params['guest'];
+    }
+
+    private function claimInvitation(?string $token = null, array $patch = [])
+    {
+        return $this->postJson('/api/public/partner-stock-invitation/claim', [
+            'token' => $token ?? $this->latestInvitationToken(),
+            'name' => 'Synthetic traveller',
+            'nationality' => 'Tanzanian',
+            'password' => 'password',
+            'password_confirmation' => 'password',
+            'activation_date' => now('Africa/Dar_es_Salaam')->addDays(2)->toDateString(),
+            'accepted_legal' => true,
+            ...$patch,
+        ]);
+    }
+
     private function assign(PartnerStockUnit $u,User $guest,array $patch=[])
     {
         return $this->postJson('/api/partner-auth/stock/'.$u->id.'/assign',['expected_version'=>0,'name'=>'Synthetic traveller','email'=>$guest->email,'arrival'=>now('Africa/Dar_es_Salaam')->addDays(2)->toDateString(),'country'=>'TZ',...$patch]);

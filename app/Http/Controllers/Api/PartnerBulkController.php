@@ -36,13 +36,22 @@ class PartnerBulkController extends Controller
     public function stock(Request $request, PartnerBulkService $service, PartnerBulkPaymentService $payments): JsonResponse
     {
         $application = $request->attributes->get('partner_application'); $service->eligible($application); $this->page($request);
-        $filter = $request->validate(['filter' => ['nullable', Rule::in(['unassigned', 'assigned'])]])['filter'] ?? null;
+        $filter = $request->validate(['filter' => ['nullable', Rule::in(['unassigned', 'assigned', 'invited'])]])['filter'] ?? null;
         $payments->retryStock($application->id);
         $query = $service->units($application);
-        if ($filter) $filter === 'unassigned' ? $query->whereNull('user_id') : $query->whereNotNull('user_id');
+        match ($filter) {
+            'unassigned' => $query->whereNull('user_id')->whereNull('invite_token_hash'),
+            'invited' => $query->whereNotNull('invite_token_hash'),
+            'assigned' => $query->whereNotNull('user_id'),
+            default => null,
+        };
         $page = $query->with(['bulkOrder', 'esim', 'assignment', 'order'])->latest('id')->paginate(20);
         return $this->json(['units' => $page->getCollection()->map(fn ($unit) => $service->stock($unit))->all(), 'pagination' => $this->pagination($page),
-            'counts' => ['available' => $service->units($application)->whereNull('user_id')->count(), 'assigned' => $service->units($application)->whereNotNull('user_id')->count()]]);
+            'counts' => [
+                'available' => $service->units($application)->whereNull('user_id')->whereNull('invite_token_hash')->count(),
+                'invited' => $service->units($application)->whereNotNull('invite_token_hash')->count(),
+                'assigned' => $service->units($application)->whereNotNull('user_id')->count(),
+            ]]);
     }
     public function assign(Request $request, int $unit, PartnerBulkService $service): JsonResponse
     {
@@ -50,7 +59,8 @@ class PartnerBulkController extends Controller
             'arrival' => ['required', 'date_format:Y-m-d', 'after_or_equal:'.now('Africa/Dar_es_Salaam')->toDateString()],
             'country' => ['required', 'string', 'regex:/^[A-Z]{2}$/']]);
         $data['team_actor']=$request->attributes->get('partner_team_member')?->id;
-        return $this->json(['unit' => $service->stock($service->assign($request->attributes->get('partner_application'), $unit, $data))]);
+        $result = $service->assign($request->attributes->get('partner_application'), $unit, $data);
+        return $this->json(['unit' => $service->stock($result['unit']), 'invitationSent' => $result['invitationSent']]);
     }
     public function handover(Request $request, int $unit, PartnerBulkService $service): JsonResponse
     {

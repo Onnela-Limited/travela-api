@@ -14,6 +14,7 @@ use App\Services\Esim\SimAssignmentService;
 use App\Services\EvPay\EvPayCheckoutService;
 use App\Services\OrderPricingService;
 use App\Support\BundleValidity;
+use App\Support\OrderCheckout;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -201,8 +202,12 @@ class OrderController extends Controller
                 'metadata' => $meta,
             ];
 
-            if (! $order || ! $order->partner_referral_id) {
-                $referral = app(\App\Services\PartnerReferralService::class)->forCheckout($v['referral_code'] ?? null, $request->user());
+            $referralCode = $v['referral_code'] ?? null;
+            if ($referralCode && ! OrderCheckout::isTopUp($v) && ! $order?->partner_referral_id &&
+                ! Order::where('user_id', $v['user_id'])
+                    ->where(fn ($query) => $query->where('payment_status', 'paid')->orWhere('status', 'paid'))
+                    ->exists()) {
+                $referral = app(\App\Services\PartnerReferralService::class)->forCheckout($referralCode, $request->user());
                 if ($referral) {
                     $orderPayload['partner_referral_id'] = $referral->id;
                     $orderPayload['referral_code'] = $referral->code;

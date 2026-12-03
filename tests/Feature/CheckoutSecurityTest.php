@@ -224,6 +224,36 @@ class CheckoutSecurityTest extends TestCase
         $this->assertSame(1000, Order::sole()->partner_commission_bps);
     }
 
+    public function test_returning_customer_order_ignores_a_referral_code(): void
+    {
+        $this->order($this->customer->id)->update(['status' => 'paid', 'payment_status' => 'paid']);
+        $referral = app(\App\Services\PartnerReferralService::class)->ensureFor($this->referralPartner());
+        $payload = $this->payload();
+        $payload['draft_id'] = 'RETURNING-CUSTOMER';
+        $payload['referral_code'] = $referral->code;
+
+        $this->mock(EvPayCheckoutService::class, fn ($mock) => $mock->shouldReceive('startCardPayment')->once()->andReturn(['checkout_url' => 'https://payments.example/test']));
+        $this->postJson('/api/orders', $payload)->assertCreated();
+        $this->assertNull(Order::where('draft_id', $payload['draft_id'])->sole()->partner_referral_id);
+    }
+
+    public function test_top_up_ignores_a_referral_code(): void
+    {
+        $referral = app(\App\Services\PartnerReferralService::class)->ensureFor($this->referralPartner());
+        $payload = $this->payload();
+
+        $this->mock(EvPayCheckoutService::class, fn ($mock) => $mock->shouldReceive('startCardPayment')->twice()->andReturn(['checkout_url' => 'https://payments.example/test']));
+        $this->postJson('/api/orders', $payload)->assertCreated();
+        $this->postJson('/api/orders', [
+            ...$payload,
+            'draft_id' => 'TOP-UP',
+            'checkoutMode' => 'topup',
+            'msisdn' => '255700000001',
+            'referral_code' => $referral->code,
+        ])->assertCreated();
+        $this->assertNull(Order::where('draft_id', 'TOP-UP')->sole()->partner_referral_id);
+    }
+
     private function referralPartner(): \App\Models\PartnerApplication
     {
         return \App\Models\PartnerApplication::create([
